@@ -10,7 +10,16 @@ Anyone can open the signing screen. Each person supplies **their own** authorize
 
 **Open App is enough to sign.** Registering a Main Mini App doesn't make a bot reply to chat messages. To also enable `/start`, see below.
 
-## Optional chat menu — no separate server
+## Chat replies for the standalone Workers deployment
+
+The `signerkit` Worker serves only the Mini App. The separate `signerkit-chat` Worker uses [chat.mjs](chat.mjs) for replies to private messages. Use only one Telegram integration for this bot: don't run the private polling bot, Pages handler or Telegram Serverless alongside it.
+
+- On `signerkit-chat` only, open **Settings → Variables and Secrets → Add**, select **Secret**, name it `BOT_TOKEN`, paste the value directly from BotFather into Cloudflare and tap **Deploy**. Do not put it on the signing site, in a URL or in chat.
+- The chat Worker has no public setup page. During activation, a temporary Cloudflare cron trigger checks every two minutes until the `SETUP_UNTIL` timestamp (Unix milliseconds, UTC). It verifies the bot username and registers the fixed HTTPS endpoint only if no webhook exists. After activation, remove the trigger under **Settings → Trigger Events**; replies do not need it. If setup expires first, set a fresh short deadline and reschedule the trigger.
+- Send `/start` in a private chat with [@SignerKitbot](https://t.me/SignerKitbot). **Sign IPA** and **Check P12** open their respective Mini App tabs. The chat Worker never downloads attachments. Telegram and Cloudflare process chat messages, so select files in the Mini App, not in chat.
+- To redeploy, keep the exact Worker name and production hostname in `chat.mjs`, disable preview URLs and request logging, and preserve the existing bindings. Run `node --test tests/chat.mjs` for offline checks; these do not contact Telegram.
+
+## Optional chat menu for Pages deployments only
 
 Do not use a bot that already has a poller or another webhook. Use the standard production Pages hostname, not a custom domain, branch or preview.
 
