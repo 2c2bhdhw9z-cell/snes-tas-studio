@@ -1,136 +1,144 @@
-"""Build one self-contained desktop/iPhone page and a Pages Direct Upload archive."""
+"""Compile our Swift SignKit sources into a WASI reactor, then package a single offline page."""
 import base64
+import gzip
 import hashlib
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
-import sys
-import tarfile
 import tempfile
 import urllib.request
 import zipfile
 
 ROOT = Path(__file__).resolve().parent
-REV = 'ecf3c3595832351217ebf85464bd89bd7da27b5f'
-SHA = '2118eafb05f5a9b1ef048260549160fb04b7c3ac3792a5873c6d7d74a908845d'
-TARGET = 'wasm32-unknown-unknown'
-BINDGEN = '0.2.128'
+KIT = ROOT.parents[1] / 'Packages/SignKit/Sources/SignKit'
+TARGET = 'wasm32-unknown-wasip1'
 
 
-def fetch(url, digest):
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read()
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ValueError(f'Unexpected dependency content: {url}')
-    return data
+def sdk_path():
+    if path := os.environ.get('SIGNKIT_SDK'):
+        return Path(path).resolve()
+    home = Path.home()
+    for root in [home/'.swiftpm/swift-sdks', home/'.local/share/swiftpm/swift-sdks', home/'Library/org.swift.swiftpm/swift-sdks']:
+        for path in root.glob(f'swift-6.4.2-RELEASE*/*/{TARGET}'):
+            return path
+    raise RuntimeError('Set SIGNKIT_SDK to the directory containing the Swift 6.4.2 WASI.sdk.')
 
 
-def use_browser_clock(rust):
-    # This revision's two legacy WASM validity checks use a constant date.
-    # Use the same real verification time as its profile validator instead.
-    core = rust / 'crates/zsign-core'
-    manifest = core / 'Cargo.toml'
-    target = "[target.'cfg(target_arch = \"wasm32\")'.dependencies]"
-    cargo = manifest.read_text()
-    if cargo.count(target) != 1:
-        raise ValueError('Unexpected WASM dependencies')
-    manifest.write_text(cargo.replace(target, target + '\njs-sys = "0.3"'))
-    # js-sys already ships in this workspace. Do not resolve new versions.
-    lock = rust / 'Cargo.lock'
-    content = lock.read_text()
-    index = content.index('dependencies = [\n', content.index('name = "zsign-core"'))
-    index = content.index('\n', index)
-    lock.write_text(content[:index] + '\n "js-sys",' + content[index:])
-    for filename in ('cert.rs', 'cms_verify.rs'):
-        source = core / 'src/crypto' / filename
-        old = 'time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap()'
-        actual = ('time::OffsetDateTime::from_unix_timestamp_nanos('
-                  '(js_sys::Date::now() as i128) * 1_000_000).expect("invalid browser time")')
-        code = source.read_text()
-        if code.count(old) != 1:
-            raise ValueError(f'Unexpected clock in {filename}')
-        source.write_text(code.replace(old, actual))
+def locale_data(resources, work):
+    # The SDK links 34 MiB of locale tables by default. Keep normalization,
+    # UTC and English/POSIX tables needed by Foundation plist and DER dates.
+    obj = subprocess.check_output(['llvm-ar', 'p', resources/'wasi/lib_FoundationICU.a', 'icu_packaged_data.cpp.obj'])
+    if hashlib.sha256(obj).hexdigest() != '83deb389d03384aa151765a0e35f6bebccde6c2faee42e99b8e89e54331dda81':
+        raise ValueError('Use the pinned Swift 6.4.2 WebAssembly SDK (ICU 76)')
+    start = obj.index(b'CmnD') - 12
+    base = start + struct.unpack_from('<H', obj, start)[0]
+    data = obj[base:obj.index(b'\x07linking', base)-6]
+    offsets = []
+    for i in range(struct.unpack_from('<I', data)[0]):
+        a, pos = struct.unpack_from('<II', data, 4 + i*8)
+        offsets.append((data[a:data.index(b'\0', a)], pos))
+    parts = []
+    for (name, pos), (_, end) in zip(offsets, offsets[1:]+[(b'',len(data))]):
+        short = name.decode().split('/', 1)[1]
+        if short.split('/')[-1] in ('root.res','pool.res','en.res','en_US.res','en_US_POSIX.res') or short in (
+                'zoneinfo64.res','dayPeriods.res','keyTypeData.res','likelySubtags.res','metaZones.res',
+                'metadata.res','numberingSystems.res','supplementalData.res','timezoneTypes.res',
+                'windowsZones.res','plurals.res','cnvalias.icu') or short.endswith('.nrm'):
+            parts.append((name, data[pos:end]))
+    out = bytearray(struct.pack('<I', len(parts)) + bytes(len(parts)*8))
+    names = []
+    for name, _ in parts:
+        names.append(len(out))
+        out += name + b'\0'
+    out += b'\xaa' * (-len(out) % 16)
+    for i, (_, body) in enumerate(parts):
+        struct.pack_into('<II', out, 4 + i*8, names[i], len(out))
+        out += body
+    (work/'tables.dat').write_bytes(obj[start:base]+out)
+    (work/'tables.c').write_text('const unsigned char icudt76_dat[] __attribute__((aligned(16))) = {\n#embed "tables.dat"\n};\n')
+    subprocess.run(['clang', '-target', TARGET, '-std=c23', '-c', 'tables.c', '-o', 'tables.o'], cwd=work, check=True)
+    return work/'tables.o'
 
 
 def build_engine(work):
-    source = work / 'source.tar.gz'
-    source.write_bytes(fetch(f'https://codeload.github.com/jveko/zsign-rs/tar.gz/{REV}', SHA))
-    with tarfile.open(source) as archive:
-        archive.extractall(work, filter='data')
-    rust = work / f'zsign-rs-{REV}'
-    use_browser_clock(rust)
-    if subprocess.check_output(['wasm-bindgen', '--version'], text=True).strip() != f'wasm-bindgen {BINDGEN}':
-        sys.exit(f'Expected wasm-bindgen {BINDGEN}')
-    subprocess.run(['cargo', 'build', '--locked', '--release', '-p', 'zsign-wasm', '--target', TARGET],
-                   cwd=rust, check=True, env=dict(os.environ, CARGO_TARGET_DIR=str(rust / 'target')))
-    pkg = work / 'pkg'
-    subprocess.run(['wasm-bindgen', '--target', 'no-modules', '--no-typescript', '--out-dir', pkg,
-                    rust / 'target' / TARGET / 'release/zsign_wasm.wasm'], check=True)
-    return rust, pkg
+    sdk = sdk_path()
+    resources = sdk/'swift.xctoolchain/usr/lib/swift_static'
+    sources = [KIT/'ASN1/DER.swift', KIT/'Util/Bytes.swift', *sorted((KIT/'Crypto').glob('*.swift'))]
+    for folder, files in [('Certs', 'AppleCertificates AppleChain PKCS12 Profile X509'),
+                          ('MachO', 'MachO MachOEdit'),
+                          ('Signing', 'Blobs CMS CodeResources Requirements MachOSigner')]:
+        sources += [KIT/folder/(name+'.swift') for name in files.split()]
+    sources += sorted((ROOT/'bridge').glob('*.swift'))
+    exports = [name for path in sources for name in re.findall(r'@_cdecl\("(sk_\w+)"\)',path.read_text())]
+    out = work/'SignKit.wasm'
+    subprocess.run(['swiftc', '-swift-version', '5', '-target', TARGET, '-sdk', sdk/'WASI.sdk',
+                    '-resource-dir', resources, '-static-stdlib', '-module-name', 'SignKit',
+                    '-O', '-whole-module-optimization', '-parse-as-library', '-Xclang-linker',
+                    '-mexec-model=reactor', '-Xclang-linker', '-resource-dir='+str(resources/'clang'),
+                    '-Xlinker','--strip-all','-Xlinker','-z','-Xlinker','stack-size=2097152',
+                    *[item for name in exports for item in ('-Xlinker','--export='+name)],
+                    *sources, locale_data(resources, work), '-o', out], check=True)
+    return out.read_bytes()
 
 
-def licenses(rust):
-    # Include the upstream notices in the downloadable page, not just this repository.
-    tree = subprocess.check_output(['cargo', 'tree', '--locked', '--offline', '-p', 'zsign-wasm',
-                                    '--target', TARGET, '--prefix', 'none', '--edges',
-                                    'normal,no-proc-macro', '--format', '{p} {l}'], cwd=rust, text=True)
-    registry = Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'registry/src'
-    notices = {}
-    for item in sorted(set(tree.replace(' (*)', '').splitlines())):
-        name, version, *_ = item.split()
-        paths = [root / f'{name}-{version[1:]}' for root in registry.glob('*')]
-        folder = rust if name.startswith('zsign-') else next(p for p in paths if p.is_dir())
-        texts = [p.read_text(errors='replace') for p in sorted(folder.iterdir()) if p.is_file()
-                 and re.match('licen[cs]e|copying|notice', p.name, re.I)]
-        if name == 'cms' and not texts:
-            texts = [fetch('https://raw.githubusercontent.com/RustCrypto/formats/master/cms/LICENSE-MIT',
-                           'ae9baa7beea910273c2f384c2a6b721fb7bd02bda3436074a1072e4ee689f985').decode()]
-        if not texts:
-            sys.exit(f'Missing notices: {name}')
-        for text in texts:
-            notices.setdefault(text, []).append(f'{name} {version}')
-    original = fetch('https://raw.githubusercontent.com/zhlynn/zsign/master/LICENSE',
-                     '57a50ade7eafe84091e7f97169e2c555980513e5d425ba8b21c76ce7458f602c').decode()
-    notices[original] = ['zhlynn/zsign']
-    return f'zsign-rs {REV} · WASM certificate validity checks use the browser clock.\n' + '\n\n'.join(', '.join(names) + '\n' + text for text, names in notices.items())
+def notices():
+    licenses = [
+        ('swiftlang/swift/swift-6.4.2-RELEASE/LICENSE.txt','770af8291f708538d8ff885a0bbc4e045cd700531741c4f99528d435c14d7f55'),
+        ('swiftlang/swift-corelibs-foundation/swift-6.4.2-RELEASE/LICENSE','0ca84095d1de77cad1a866ebbad28f8db98a0826c6055d92b0608c5baa1643e2'),
+        ('unicode-org/icu/release-76-1/LICENSE','01edac20612b1e590c1c1cfb02b7218c6adc7b0a944eda7a1e03aeee10725aed'),
+        ('llvm/llvm-project/llvmorg-21.1.8/llvm/LICENSE.TXT','8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee'),
+        ('WebAssembly/wasi-libc/wasi-sdk-29/LICENSE','2711a8b5a5cdfef0e639f96c1aca12ae23d7d64a02d0507f1bdf14d2b27bbc3a'),
+        ('WebAssembly/wasi-libc/wasi-sdk-29/LICENSE-MIT','23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3'),
+        ('WebAssembly/wasi-libc/wasi-sdk-29/libc-top-half/musl/COPYRIGHT','f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af'),
+        ('WebAssembly/wasi-libc/wasi-sdk-29/libc-bottom-half/cloudlibc/LICENSE','c8b789cf5a746611e6300a0cc7750dbf92b61912a709d04e639245f7290656d0'),
+        ('WebAssembly/wasi-libc/wasi-sdk-29/fts/musl-fts/COPYING','55af87e4017668f54467a3380e7ebbac5e672d8c763bfe95e6fc882a6fdc4046')]
+    text = 'SignKit · Swift 6.4.2 WebAssembly runtime · ICU data subset for English and UTC.\n'
+    for path, digest in licenses:
+        with urllib.request.urlopen('https://raw.githubusercontent.com/'+path, timeout=30) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError('Unexpected license: '+path)
+        text += '\n'+path+'\n'+data.decode()+'\n'
+    return text.encode()
 
 
 def encoded(data):
     return base64.b64encode(data).decode('ascii')
 
 
-def package(rust, pkg):
-    web = ROOT / 'web'
-    app = (web / 'app.js').read_text()
-    worker = (pkg / 'zsign_wasm.js').read_text() + '\n' + (web / 'worker.js').read_text()
-    if '</script' in (worker + app).lower():
+def package(engine, credits):
+    web = ROOT/'web'
+    limit = '500'
+    app = (web/'app.js').read_text().replace('IPA_LIMIT_MIB',limit)
+    worker = '\n'.join((web/name).read_text() for name in ['runtime.js','archive.js','worker.js'])
+    page = (web/'index.html').read_text()
+    if '</script' in (app+worker).lower():
         raise ValueError('Unexpected script closing tag')
-    page = (web / 'index.html').read_text()
-    for label, value in {
-        'APP_DIGEST': encoded(hashlib.sha256(app.encode()).digest()),
-        '/* STYLE */': (web / 'style.css').read_text(),
-        'WORKER_SOURCE': worker,
-        'APP_SOURCE': app,
-        'ENGINE_BYTES': encoded((pkg / 'zsign_wasm_bg.wasm').read_bytes()),
-        'LICENSE_BYTES': encoded(licenses(rust).encode()),
-    }.items():
+    for label, value in {'APP_DIGEST':encoded(hashlib.sha256(app.encode()).digest()),
+                         '/* STYLE */':(web/'style.css').read_text(), 'APP_SOURCE':app,
+                         'ENGINE_BYTES':encoded(gzip.compress(engine, compresslevel=9, mtime=0)),
+                         'WORKER_SOURCE':worker,'LICENSE_BYTES':encoded(credits)}.items():
         if page.count(label) != 1:
             raise ValueError(label)
         page = page.replace(label, value)
-    site = ROOT / 'dist'
+    page = page.replace('IPA_LIMIT_MIB',limit)
+    site = ROOT/'dist'
     site.mkdir(exist_ok=True)
-    (site / 'index.html').write_bytes(page.encode())
-    files = {'index.html': page, '_headers': (ROOT / 'pages/_headers').read_text()}
-    for filename in ('_worker.js', '_routes.json'):
-        files[filename] = (ROOT / 'pages' / filename).read_text()
-    dest = ROOT / 'SignerKit-Pages.zip'
-    with zipfile.ZipFile(dest, 'w') as z:
-        for name, data in files.items():
-            z.writestr(zipfile.ZipInfo(name), data.encode(), compress_type=zipfile.ZIP_DEFLATED)
-    print(f'{dest.name}: {dest.stat().st_size:,} bytes; index.html: {len(page.encode()):,} bytes')
+    (site/'index.html').write_bytes(page.encode())
+    files = {'index.html':page.encode(),'_headers':(ROOT/'pages/_headers').read_bytes()}
+    for kind in ('Workers','Pages'):
+        if kind == 'Pages':
+            for name in ('_worker.js','_routes.json'):
+                files[name] = (ROOT/'pages'/name).read_bytes()
+        dest = ROOT/f'SignerKit-{kind}.zip'
+        with zipfile.ZipFile(dest,'w') as archive:
+            for name, content in files.items():
+                archive.writestr(zipfile.ZipInfo(name),content,compress_type=zipfile.ZIP_DEFLATED)
+        print(f'{dest.name}: {dest.stat().st_size:,} bytes; HTML: {len(page.encode()):,} bytes')
 
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:
-        package(*build_engine(Path(directory)))
+        package(build_engine(Path(directory)), notices())

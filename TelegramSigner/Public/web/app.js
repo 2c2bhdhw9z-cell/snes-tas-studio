@@ -1,7 +1,7 @@
 'use strict';
 const el = id => document.getElementById(id);
 const fields = [
-  { id: 'ipa', suffix: /\.ipa$/i, max: 64 },
+  { id: 'ipa', suffix: /\.ipa$/i, max: IPA_LIMIT_MIB },
   { id: 'keyFile', suffix: /\.(p12|pfx)$/i, max: 4 },
   { id: 'profile', suffix: /\.mobileprovision$/i, max: 16 },
 ];
@@ -68,7 +68,7 @@ function choose(next) {
   el('check').setAttribute('aria-pressed', String(!sign));
   el('heading').textContent = sign ? 'Sign an app' : 'Check a P12';
   el('intro').textContent = sign ? 'Choose your developer build and signing files. Nothing is uploaded.'
-    : 'Check whether your signing identity opens on this device. No upload or revocation check.';
+    : 'Test your password and verify that your certificate matches its private key. Nothing is uploaded.';
   el('filesHeading').textContent = sign ? 'Signing files' : 'Certificate file';
   el('ipaRow').hidden = el('profileRow').hidden = !sign;
   el('ipa').required = el('profile').required = sign;
@@ -86,7 +86,7 @@ function fail(message) {
   el('status').focus();
 }
 
-function complete(output) {
+function complete(output, expiry) {
   clearJob();
   el('editor').hidden = true;
   el('result').hidden = false;
@@ -94,7 +94,6 @@ function complete(output) {
   el('share').hidden = el('save').hidden = true;
   if (output) {
     resultFile = new File([output], 'Signed.ipa', { type: 'application/octet-stream' });
-    output.fill(0);
     resultURL = URL.createObjectURL(resultFile);
     el('save').href = resultURL;
     el('save').hidden = false;
@@ -102,8 +101,9 @@ function complete(output) {
     el('resultTitle').textContent = 'Your signed IPA is ready';
     el('detail').textContent = 'Save before closing. Keep this file private: the embedded profile may include device IDs. Installation is separate.';
   } else {
-    el('resultTitle').textContent = 'Identity opened';
-    el('detail').textContent = 'The P12 unlocked locally. This does not confirm device eligibility or revocation status.';
+    el('resultTitle').textContent = 'Certificate and key match';
+    const until = new Date(expiry).toLocaleDateString();
+    el('detail').textContent = `SignKit unlocked the P12 and verified a test signature. Expires ${until}. This is not an Apple trust, device or revocation check.`;
   }
 }
 
@@ -127,17 +127,17 @@ function run(event) {
     el('runJob').hidden = true;
     el('cancel').hidden = false;
     notify('Opening your signing identity…');
-    timer = setTimeout(() => fail('Timed out. Try a smaller app.'), 120000);
+    timer = setTimeout(() => fail('SignKit timed out. Keep this page open and try again.'), mode === 'sign' ? 600000 : 90000);
     worker.onerror = event => {
       event.preventDefault();
       if (worker === active) fail('Signing stopped. Try opening this page in Safari.');
     };
     worker.onmessage = ({ data }) => {
       if (active !== worker) return;
-      if (data.type === 'working') notify('Signing on this device… Keep this page open.');
+      if (data.type === 'working') notify(data.message);
       else if (data.type === 'failed') fail(data.message);
-      else if (data.type === 'checked' && mode === 'check') complete();
-      else if (data.type === 'signed' && mode === 'sign' && data.output?.byteLength) complete(data.output);
+      else if (data.type === 'checked' && mode === 'check') complete(null, data.expiry);
+      else if (data.type === 'signed' && mode === 'sign' && data.output instanceof Blob && data.output.size) complete(data.output);
       else fail('No result. Check your files and try again.');
     };
     const engine = decode('engine');

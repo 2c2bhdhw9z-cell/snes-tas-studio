@@ -2,10 +2,9 @@
 
 An iPhone app that signs other iPhone apps, on the phone, with no computer.
 
-The iPhone app’s signing engine is ours — not zsign,
-which every other on-device signer (ESign, GBox, Feather, KSign, VexSign, ProSign)
-runs underneath. See [docs/RESEARCH.md](docs/RESEARCH.md) for what the others do and
-how that was worked out, and [docs/PLAN.md](docs/PLAN.md) for where this is going.
+The iPhone app and Telegram Mini App use our [Swift SignKit](Packages/SignKit) engine.
+It implements Apple’s signing formats; the web version compiles the same signing code to WebAssembly.
+See [docs/RESEARCH.md](docs/RESEARCH.md) for comparisons and [docs/PLAN.md](docs/PLAN.md) for the roadmap.
 [docs/AUDIT.md](docs/AUDIT.md) is every file read line by line, with all 137 problems found
 in it, numbered. [docs/NEXT.md](docs/NEXT.md) is what people would want next — features worth
 adding, fixes that come first, and what is only half built — and
@@ -51,10 +50,9 @@ most of the second.
 
 ## Telegram options
 
-[Public SignerKit Mini App](TelegramSigner/Public/README.md) runs a browser build of
-zsign-rs on each visitor’s device. It’s separate from the iOS code and doesn’t give
-visitors access to the private worker. Cloudflare Pages works without Telegram Serverless.
-
+[Public SignerKit Mini App](TelegramSigner/Public/README.md) signs on each visitor’s
+own device, with a 500 MiB IPA limit. It shares SignKit with the iOS app, not its
+storage or signing identities. The Telegram chat menu is a separate service.
 
 [TelegramSigner](TelegramSigner/README.md) is a separate, self-hosted, single-owner bot for
 small developer builds. It reuses SignKit, not the iPhone app or its storage. Signing keys

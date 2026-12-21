@@ -213,35 +213,7 @@ public struct MachOFileSigner {
         cd.codeHashes = try hashPages(of: file, upTo: codeLimit, kind: options.hashKind,
                                       progress: progress)
 
-        let requirements = options.adhoc
-            ? Requirement.emptySet()
-            : Requirement.set(designated: Requirement.designated(identifier: options.identifier,
-                                                                 subjectCN: chain.first?.commonName ?? ""))
-        cd.specialHashes[CSSlot.requirements] = Hasher.hash(options.hashKind, requirements.encoded)
-        if let h = options.infoPlistHash { cd.specialHashes[CSSlot.infoPlist] = h }
-        if let h = options.resourcesHash { cd.specialHashes[CSSlot.resourceDir] = h }
-
-        var xmlBlob: Blob?
-        var derBlob: Blob?
-        if let ents = options.entitlements.map({ Entitlements.storable($0).kept }), !ents.isEmpty {
-            xmlBlob = try Entitlements.xmlBlob(ents)
-            derBlob = try Entitlements.derBlob(ents)
-            cd.specialHashes[CSSlot.entitlements] = Hasher.hash(options.hashKind, xmlBlob!.encoded)
-            cd.specialHashes[CSSlot.derEntitlements] = Hasher.hash(options.hashKind, derBlob!.encoded)
-        }
-
-        var sb = SuperBlob()
-        sb.add(CSSlot.codeDirectory, cd.blob)
-        sb.add(CSSlot.requirements, requirements)
-        if let x = xmlBlob { sb.add(CSSlot.entitlements, x) }
-        if let d = derBlob { sb.add(CSSlot.derEntitlements, d) }
-        if let key = key, !chain.isEmpty, !options.adhoc {
-            sb.add(CSSlot.signatureSlot, Blob.wrapper(try CMS.sign(codeDirectories: [cd], key: key,
-                                                                   chain: chain)))
-        } else {
-            sb.add(CSSlot.signatureSlot, Blob.wrapper(Data()))
-        }
-        return sb.encoded()
+        return try MachOSigner(key: key, chain: chain).seal(cd, options: options)
     }
 
     /// Reads the file a few megabytes at a time and hashes each 4 KB page,

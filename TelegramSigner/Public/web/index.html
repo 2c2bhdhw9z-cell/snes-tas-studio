@@ -34,7 +34,7 @@
           <div class="group">
             <label class="row" id="ipaRow">
               <span class="icon blue"><svg aria-hidden="true"><use href="#cube"/></svg></span>
-              <span class="info">App file<span class="sub">.ipa · Up to 64 MiB</span></span>
+              <span class="info">App file<span class="sub">.ipa · Up to IPA_LIMIT_MIB MiB</span></span>
               <svg aria-hidden="true" class="state"><use href="#plus"/></svg>
               <input type="file" id="ipa" aria-label="Choose your IPA" required>
             </label>
@@ -74,7 +74,7 @@
     <details><summary>Privacy &amp; compatibility</summary>
       <p>Only use a copy you trust. Signing runs locally in this page. No bot messages, analytics, uploads or saved identities. Never send your keys in chat.</p>
       <p>Use an Apple-issued profile matching your certificate, app and device. This tool doesn’t check online revocation, register devices or install apps. The signed IPA includes your profile and may expose device IDs. Keep it private.</p>
-      <p>Use smaller exports on phones. If this browser cannot save files, open the same trusted page in Safari before selecting anything. Closing the page clears the current job.</p>
+      <p>Powered by Swift SignKit. Choose an arm64 build. Large files can take several minutes; keep this screen open. If this browser cannot save files, open the same trusted page in Safari before selecting anything. Closing the page clears the current job.</p>
       <button type="button" class="quiet" id="licenses">Open-source notices</button><pre id="notices" hidden></pre>
     </details>
     <noscript>JavaScript is required for local signing.</noscript>

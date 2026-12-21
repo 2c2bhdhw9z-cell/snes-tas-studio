@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
+import { gunzipSync } from 'node:zlib';
 import { randomUUID, createHash } from 'node:crypto';
 import pages from '../pages/_worker.js';
 
@@ -67,16 +67,9 @@ test('pages worker has no signing credentials and packaged page does not need ne
   const client = page.match(/<script>([\s\S]*?)<\/script>/)[1];
   assert.ok(page.includes('sha256-' + createHash('sha256').update(client).digest('base64')));
   const bytes = Buffer.from(page.match(/id="engine">([^<]+)/)[1],'base64');
-  const wasm = await WebAssembly.compile(bytes);
-  assert.ok(WebAssembly.Module.exports(wasm).some(x => x.name === 'wasmsigner_sign_ipa'));
-  const source = page.match(/id="worker">([\s\S]*?)<\/script>/)[1];
-  const messages=[];
-  const self={ postMessage: event=>messages.push(event), close() {} };
-  const context={ self, TextDecoder, TextEncoder, WebAssembly, Uint8Array };
-  vm.runInNewContext(source, context);
-  const data={ engine:bytes, key:new Blob(['Not a P12']), action:'check', passphrase:'' };
-  await self.onmessage({data});
-  assert.equal(messages.length,1);
-  assert.equal(messages[0].type,'failed');
-  assert.match(messages[0].message,/Apple signing identity/);
+  const wasm = await WebAssembly.compile(gunzipSync(bytes));
+  assert.ok(WebAssembly.Module.exports(wasm).some(x => x.name === 'sk_call'));
+  assert.ok(WebAssembly.Module.imports(wasm).every(x => x.module === 'wasi_snapshot_preview1'));
+  assert.match(page, /Up to 500 MiB/);
+  assert.doesNotMatch(page, /wasm_bindgen|WasmSigner|IPA_LIMIT_MIB/);
 });
