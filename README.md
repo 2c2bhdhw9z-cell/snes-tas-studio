@@ -34,15 +34,27 @@ most of the second.
   else by name.
 - **Shows what is inside an app**: every program in it, everything each one links, what its
   signature says, and one tap to take a carried library out.
-- **Keeps source apps up to date.** My apps says when a source has a newer version; one tap
-  downloads it, signs it and installs it.
+- **Checks sources on demand.** Pull down in Sources or My Apps, or use Check my sources
+  in Shortcuts. Adding a source fetches just the new list. Launch restores the last good
+  lists from the local cache; changing tabs never refreshes them. If the cache is empty,
+  tap Refresh All Sources or open a source and tap Load Apps. Background checks are opt-in
+  under Settings → Sources. One tap on Update downloads, signs and starts installation.
 - **Light, dark, or follow the phone.**
 - **Handles multi-gigabyte apps.** Imports, downloads, unpacking, resource hashing,
   Mach-O signing, packing and installation all stream in small chunks. A 2 GB app is
   never loaded into memory; ZIP64 covers archives that pass 4 GB; long jobs stay alive
   when the screen locks; disk room is checked from the real unpacked sizes first.
 - **Installs from the phone itself.** The app is served by the phone; nothing is uploaded.
-- **Reads the phone's own ID** with no computer.
+- **Device UDID.** Settings → Device → Device UDID can show a single ID listed in a
+  provisioning profile (not proof of this phone’s ID), or request a live reading through
+  iOS Settings. The local callback stays on the phone. Return to Signer to check the result.
+
+## Optional Telegram companion
+
+[TelegramSigner](TelegramSigner/README.md) is a separate, self-hosted, single-owner bot for
+small developer builds. It reuses SignKit, not the iPhone app or its storage. Signing keys
+stay on the private host; Telegram receives both IPAs, including the embedded provisioning
+profile in the output. The companion is not an installation service.
 
 ## Layout
 

@@ -342,64 +342,124 @@ private struct DeviceSettings: View {
     }
 }
 
+@MainActor
 struct UDIDView: View {
     @ObservedObject var udid: UDIDReader
+    @EnvironmentObject private var store: Store
     @State private var notice: String?
+    @State private var includeSerial = false
+    @State private var listed: [ListedID] = []
+
+    private struct ListedID: Sendable {
+        let source: String
+        let value: String
+    }
 
     var body: some View {
+        let imported = store.profiles.map { store.profileURL(for: $0) }
         List {
             if let id = udid.udid {
-                Section("UDID") {
-                    Text(id).font(.footnote.monospaced()).textSelection(.enabled)
-                    Button {
-                        UIPasteboard.general.string = id
-                        notice = "UDID copied"
-                    } label: {
-                        Label("Copy UDID", systemImage: "doc.on.doc")
-                    }
+                Section {
+                    copyableID(id)
+                } header: {
+                    Text("UDID received from Settings")
+                } footer: {
+                    Text("Signer received the ID even if Settings couldn’t finish installing the profile.")
                 }
                 if let serial = udid.serial {
                     Section("Serial number") { Text(serial).font(.footnote.monospaced()).textSelection(.enabled) }
                 }
             } else {
                 Section {
-                    if udid.isWaiting {
-                        HStack { ProgressView(); Text("Waiting for iOS…") }
-                        Button("Cancel", role: .cancel) { udid.stop() }
+                    if udid.isWaiting && udid.error == nil {
+                        HStack {
+                            ProgressView()
+                            Text(udid.profileSent ? "Profile sent. Waiting for Settings…" : "Waiting for profile download…")
+                        }
                     } else {
                         Button {
-                            Task { await udid.start() }
+                            Task { await udid.start(includeSerial: includeSerial) }
                         } label: {
                             Label(udid.error == nil ? "Read device ID" : "Try Again", systemImage: "iphone")
                         }
+                        Toggle("Also request serial number", isOn: $includeSerial)
                     }
-                } footer: {
                     if udid.isWaiting {
-                        Text("Allow the download, then open iOS Settings → Profile Downloaded. Review and install “Read this phone’s ID” within two minutes, then return to Signer.")
+                        Button("Cancel", role: .cancel) { udid.stop() }
+                    }
+                } header: {
+                    Text("Read through iOS Settings")
+                } footer: {
+                    if let error = udid.error {
+                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(Ink.danger)
+                    } else if udid.profileSent {
+                        Text("Open Settings → Profile Downloaded. Review and install “Read this phone’s ID” within two minutes. Return here even if Settings reports an error.")
+                    } else if udid.isWaiting {
+                        Text("Allow the download in your browser, then open Settings → Profile Downloaded.")
                     } else {
-                        Text("The profile sends your device ID and serial number to Signer on this device only. You can remove the profile afterwards.")
+                        Text("The profile sends the requested details to Signer on this phone only.")
                     }
                 }
             }
-            if let error = udid.error {
-                Section { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(Ink.danger) }
+            if !listed.isEmpty {
+                Section("Profile-listed UDIDs · No install needed") {
+                    ForEach(listed, id: \.source) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(entry.source).font(.headline)
+                            Text("Profile-listed UDID, not a verified reading of this phone.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            copyableID(entry.value, fromProfile: true)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
             }
         }
         .signerList()
         .navigationTitle("Device UDID").navigationBarTitleDisplayMode(.inline)
         .safeAreaInset(edge: .bottom, spacing: 0) { Notice(text: $notice) }
+        .task(id: imported) {
+            listed = []
+            let scan = Task.detached(priority: .utility) {
+                let embedded = Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")
+                var results: [ListedID] = []
+                for (index, url) in ([embedded] + imported).enumerated() {
+                    if Task.isCancelled { break }
+                    guard url.isFileURL, let profile = try? ProvisioningProfile(url: url),
+                          !profile.isEnterprise, let id = UDIDRequest.singleDevice(profile.devices) else { continue }
+                    let source = index == 0 ? "Signer’s embedded profile" : "Imported profile \(index)"
+                    results.append(ListedID(source: source, value: id))
+                }
+                return results
+            }
+            let results = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
+            guard !Task.isCancelled else { return }
+            listed = results
+        }
+    }
+
+    private func copyableID(_ id: String, fromProfile: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(id).font(.footnote.monospaced()).textSelection(.enabled)
+            Button {
+                UIPasteboard.general.setItems([["public.utf8-plain-text": id]], options: [.localOnly: true])
+                notice = fromProfile ? "Profile-listed UDID copied" : "UDID copied"
+            } label: {
+                Label(fromProfile ? "Copy profile-listed UDID" : "Copy UDID", systemImage: "doc.on.doc")
+            }
+        }
     }
 }
 
 private struct SourceSettings: View {
-    @AppStorage(BackgroundRefresh.settingKey) private var checkInBackground = true
+    @AppStorage(BackgroundRefresh.settingKey) private var checkInBackground = false
 
     var body: some View {
         List {
             Section {
                 Toggle("Background updates", isOn: $checkInBackground)
             } footer: {
-                Text("Check sources when iOS allows and notify you of new versions. Signer won’t download or sign apps automatically.")
+                Text("Switching tabs never refreshes sources. Pull down in Sources or My Apps to check for updates. Turn this on to also let iOS check in the background and notify you.")
             }
             Section("Siri and Shortcuts") {
                 ToolLabel(symbol: "square.stack.3d.up", title: "Available in Shortcuts",
@@ -411,6 +471,7 @@ private struct SourceSettings: View {
         .onChange(of: checkInBackground) { on in
             Task {
                 if on { await BackgroundRefresh.askAboutNotifications() }
+                else { await SourceLoader.shared.cancelBackgroundChecks() }
                 BackgroundRefresh.schedule()
             }
         }

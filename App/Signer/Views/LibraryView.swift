@@ -195,7 +195,12 @@ struct LibraryView: View {
         case .all: return "No apps"
         case .imported: return "No imported apps"
         case .signed: return "No signed copies"
-        case .updates: return "No updates available"
+        case .updates:
+            if store.sources.isEmpty { return "No sources added" }
+            if !loader.loading.isEmpty { return "Checking for updates…" }
+            if !loader.failures.isEmpty { return "Some sources couldn’t be checked" }
+            if store.sources.contains(where: { loader.feeds[$0.id] == nil }) { return "Check your sources" }
+            return "No updates in saved lists"
         }
     }
 

@@ -8,7 +8,15 @@ final class Store: ObservableObject {
 
     @Published var certificates: [StoredCertificate] = []
     @Published var profiles: [StoredProfile] = []
-    @Published var library: [LibraryApp] = []
+    // Catalog rows need one lookup, not a filter and a sort per visible app.
+    private(set) var newestByBundle: [String: LibraryApp] = [:]
+    @Published var library: [LibraryApp] = [] {
+        didSet {
+            newestByBundle = Dictionary(library.map { ($0.bundleID, $0) }, uniquingKeysWith: { first, next in
+                Version.isNewer(next.version, than: first.version) ? next : first
+            })
+        }
+    }
     @Published var sources: [Source] = []
     @Published var selectedCertificateID: UUID?
 

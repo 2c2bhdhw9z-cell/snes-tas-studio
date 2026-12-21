@@ -11,18 +11,21 @@ import UIKit
 /// The profile and the reply stay on this device.
 @MainActor
 final class UDIDReader: ObservableObject {
-    @Published var udid: String?
-    @Published var serial: String?
-    @Published var isWaiting = false
-    @Published var error: String?
+    @Published private(set) var udid: String?
+    @Published private(set) var serial: String?
+    @Published private(set) var isWaiting = false
+    @Published private(set) var profileSent = false
+    @Published private(set) var error: String?
 
     private var listener: NWListener?
     private var connections: [NWConnection] = []
     private var timeout: Task<Void, Never>?
+    private var includeSerial = false
     private(set) var profileURL: URL?
 
-    func start() async {
+    func start(includeSerial: Bool = false) async {
         stop()
+        self.includeSerial = includeSerial
         error = nil
         udid = nil
         serial = nil
@@ -32,13 +35,14 @@ final class UDIDReader: ObservableObject {
             // The profile is generated here, so let the OS choose a free loopback port.
             server = try NWListener.loopback()
         } catch {
-            fail("Could not start the local reader: \(error.localizedDescription)")
+            fail("Could not start the local reader. Tap Try Again.")
             return
         }
         listener = server
         server.newConnectionHandler = { [weak self, weak server] conn in
             Task { @MainActor in
-                guard let self, let server, self.listener === server else { conn.cancel(); return }
+                guard let self, let server, self.listener === server, self.profileURL != nil,
+                      self.connections.count < 12 else { conn.cancel(); return }
                 self.connections.append(conn)
                 conn.start(queue: .global(qos: .userInitiated))
                 self.receive(conn, buffer: Data())
@@ -52,16 +56,19 @@ final class UDIDReader: ObservableObject {
             return
         }
         profileURL = url
-        timeout = Task { [weak self, weak server] in
+        // Keep the reader alive until stop() balances KeepAwake, even if the view goes away.
+        timeout = Task {
             do { try await Task.sleep(nanoseconds: 120_000_000_000) } catch { return }
-            guard let self, let server, self.listener === server else { return }
-            self.fail("The request expired. Tap Try Again and install the new profile in Settings.")
+            guard listener === server, udid == nil else { return }
+            fail(error ?? (profileSent
+                ? "Profile sent, but no device ID came back from Settings. Try again with a new profile."
+                : "The browser didn’t download the profile in time. Tap Try Again and allow the download."))
         }
         #if canImport(UIKit)
         // Safari and Settings are in front while the profile talks back to Signer.
         KeepAwake.shared.begin("reading device ID")
         let opened = await UIApplication.shared.open(url)
-        if listener === server && !opened {
+        if listener === server && !opened && !profileSent && udid == nil {
             fail("iOS couldn’t open the profile. Check your default browser and try again.")
         }
         #endif
@@ -83,35 +90,49 @@ final class UDIDReader: ObservableObject {
         if profileURL != nil { KeepAwake.shared.end() }
         #endif
         profileURL = nil
+        profileSent = false
         isWaiting = false
     }
 
     private func receive(_ conn: NWConnection, buffer: Data) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
             Task { @MainActor in
-                guard let self, self.connections.contains(where: { $0 === conn }) else { return }
-                guard error == nil, let data, !data.isEmpty else { self.close(conn); return }
+                guard let self, self.connections.contains(where: { $0 === conn }),
+                      let server = self.listener, let port = server.port?.rawValue, port > 0 else { return }
+                guard error == nil, data?.isEmpty == false || (complete && !buffer.isEmpty) else {
+                    self.close(conn); return
+                }
                 var all = buffer
-                all.append(data)
+                if let data { all.append(data) }
                 switch UDIDRequest.parse(all, complete: complete) {
                 case .incomplete:
                     self.receive(conn, buffer: all)
-                case .profileDownload:
-                    guard let port = self.listener?.port?.rawValue, port > 0 else { self.close(conn); return }
-                    self.reply(on: conn, data: UDIDRequest.profile(port: port), type: "application/x-apple-aspen-config")
-                case .notFound:
-                    self.reply(on: conn, status: "404 Not Found")
-                case .invalid:
-                    self.reply(on: conn, status: "400 Bad Request")
-                    if all.starts(with: "POST /udid ".utf8) {
-                        self.error = "The profile didn’t return a device ID. Cancel and try again."
+                case .profileDownload where self.udid == nil:
+                    let profile = UDIDRequest.profile(port: port, includeSerial: self.includeSerial)
+                    self.reply(on: conn, UDIDRequest.response(type: "application/x-apple-aspen-config", data: profile)) {
+                        self.profileSent = true
                     }
-                case .device(let id, let serial):
-                    guard self.udid == nil else { self.close(conn); return }
+                case .invalid:
+                    self.reply(on: conn, UDIDRequest.response("400 Bad Request"))
+                    if self.udid == nil && all.starts(with: "POST /udid ".utf8) {
+                        self.error = "Settings replied without a readable device ID. Try again with a new profile."
+                    }
+                case .device(let id, let serial) where self.udid == nil:
                     self.error = nil
-                    self.serial = serial
+                    self.serial = self.includeSerial ? serial : nil
                     self.udid = id
-                    self.reply(on: conn, data: Data("Done. Return to Signer.".utf8), finish: true)
+                    // Settings may not follow the redirect. The reading is already usable.
+                    self.timeout?.cancel()
+                    self.timeout = Task {
+                        do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                        guard self.listener === server else { return }
+                        self.stop()
+                    }
+                    self.reply(on: conn, UDIDRequest.redirect(port: port))
+                case .done where self.udid != nil:
+                    self.reply(on: conn, UDIDRequest.completion) { self.stop() }
+                default:
+                    self.reply(on: conn, UDIDRequest.response("404 Not Found"))
                 }
             }
         }
@@ -122,16 +143,13 @@ final class UDIDReader: ObservableObject {
         conn.cancel()
     }
 
-    private func reply(on conn: NWConnection, status: String = "200 OK", data: Data = Data(),
-                       type: String = "text/plain", finish: Bool = false) {
-        var head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nCache-Control: no-store\r\n"
-        head += "Content-Length: \(data.count)\r\nConnection: close\r\n\r\n"
-        conn.send(content: Data(head.utf8) + data, completion: .contentProcessed { [weak self] _ in
+    private func reply(on conn: NWConnection, _ response: Data, delivered: (@MainActor @Sendable () -> Void)? = nil) {
+        conn.send(content: response, completion: .contentProcessed { [weak self] error in
             Task { @MainActor in
                 guard let self, self.connections.contains(where: { $0 === conn }) else { return }
                 // Cancelling the connection before this callback can discard the reply to iOS.
                 self.close(conn)
-                if finish { self.stop() }
+                if error == nil { delivered?() }
             }
         })
     }

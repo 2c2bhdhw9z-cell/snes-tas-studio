@@ -65,11 +65,8 @@ struct RootView: View {
                 IPASigner.clearLeftovers()
             }.value
             if freed > 0 { store.leftoversFreed = freed }
-            // Reading the sources at launch is what lets My apps say an update is waiting
-            // without opening the Sources tab first.
-            await SourceLoader.shared.refreshAll(store.sources)
-            // The switch defaults to on, so the permission question has to be asked here,
-            // not only when the switch is changed.
+            // Only restore saved catalogs. Pulling down explicitly requests a network refresh.
+            await SourceLoader.shared.restore(store.sources)
             if BackgroundRefresh.isOn { await BackgroundRefresh.askAboutNotifications() }
         }
         // One place for "Imported successfully", the password prompt and any complaint.

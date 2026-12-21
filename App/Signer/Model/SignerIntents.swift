@@ -129,9 +129,11 @@ struct UpdatesWaitingIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog & ReturnsValue<Int> {
-        let waiting = Store.shared.library.filter { SourceLoader.shared.update(for: $0) != nil }
+        let store = Store.shared
+        await SourceLoader.shared.restore(store.sources)
+        let waiting = store.library.filter { SourceLoader.shared.update(for: $0) != nil }
         let names = waiting.prefix(4).map(\.name).joined(separator: ", ")
-        let words = waiting.isEmpty ? "Nothing is waiting." : "\(waiting.count) waiting: \(names)"
+        let words = waiting.isEmpty ? "No updates in saved lists. Use Check my sources to refresh." : "\(waiting.count) waiting: \(names)"
         return .result(value: waiting.count, dialog: IntentDialog("\(words)"))
     }
 }

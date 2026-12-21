@@ -153,7 +153,7 @@ struct LibraryApp: Codable, Identifiable, Hashable {
 }
 
 /// An app repository ("source") the user added.
-struct Source: Codable, Identifiable, Hashable {
+struct Source: Codable, Identifiable, Hashable, Sendable {
     var id: UUID
     var url: URL
     var name: String

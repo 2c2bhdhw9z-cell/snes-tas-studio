@@ -28,6 +28,13 @@ struct SourcesView: View {
                                actionTitle: "Add Source", actionSymbol: "plus", action: { adding = true })
                         .bareRow()
                 } else {
+                    if !selecting && loader.feeds.isEmpty && loader.loading.isEmpty {
+                        Button {
+                            Task { await loader.refreshAll(store.sources) }
+                        } label: {
+                            Label("Refresh All Sources", systemImage: "arrow.clockwise")
+                        }
+                    }
                     let failed = store.sources.filter { source in
                         !loader.loading.contains(source.id) && loader.failures[source.id] != nil
                     }
@@ -39,7 +46,7 @@ struct SourcesView: View {
                     Section {
                         ForEach(store.sources) { source in sourceRow(source) }
                     } footer: {
-                        Text("Pull down to refresh all sources.")
+                        Text("Pull down to refresh all sources. Switching tabs keeps your saved lists.")
                     }
                 }
             }
@@ -49,7 +56,6 @@ struct SourcesView: View {
                 SourceAppsView(source: source, loader: loader, get: get, remove: remove)
             }
             .refreshable { await loader.refreshAll(store.sources) }
-            .task { await loader.refreshAll(store.sources) }
             .toolbar {
                 if !store.sources.isEmpty {
                     ToolbarItem(placement: .navigationBarLeading) {
@@ -127,7 +133,11 @@ struct SourcesView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(feed?.name ?? source.name).font(.headline).foregroundStyle(.primary)
                 if loader.loading.contains(source.id) {
-                    HStack { ProgressView().controlSize(.small); Text("Refreshing…") }
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        if let feed { Text("\(feed.apps.count) apps · Refreshing…") }
+                        else { Text("Loading apps…") }
+                    }
                 } else if let failure = loader.failures[source.id] {
                     Label(failure, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Ink.danger).lineLimit(2)
@@ -328,14 +338,19 @@ private struct SourceAppsView: View {
     @State private var pendingRemoval: SourceRemoval?
     @State private var search = ""
 
+    private struct SearchKey: Equatable {
+        let revision: UUID?
+        let query: String
+    }
+
+    @State private var matches: [SourceApp] = []
+    @State private var completedSearch: SearchKey?
+    @State private var limit = 100
+
     var body: some View {
         let feed = loader.feeds[source.id]
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        let apps = (feed?.apps ?? []).filter { app in
-            query.isEmpty || app.name.localizedCaseInsensitiveContains(query)
-                || app.bundleID.localizedCaseInsensitiveContains(query)
-                || app.developer?.localizedCaseInsensitiveContains(query) == true
-        }
+        let key = SearchKey(revision: feed?.revision, query: query)
         List {
             if loader.failures[source.id] != nil || feed?.hasDownloads != true {
                 Section {
@@ -345,19 +360,21 @@ private struct SourceAppsView: View {
                     } else if let failure = loader.failures[source.id] {
                         Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.danger)
                         Button("Try Again") { Task { await loader.refresh(source) } }
+                    } else if feed == nil {
+                        Button {
+                            Task { await loader.refresh(source) }
+                        } label: { Label("Load Apps", systemImage: "arrow.clockwise") }
                     } else if let feed, !feed.apps.isEmpty {
                         Text("This source has no usable download links.").foregroundStyle(.secondary)
                     }
                     removeButton
                 }
             }
-            if apps.isEmpty, let feed {
-                EmptyMessage(symbol: "magnifyingglass", title: feed.apps.isEmpty ? "No apps yet" : "No matches",
-                             detail: feed.apps.isEmpty ? "Pull down to refresh this source." : "Try another name, developer or bundle ID.")
-                    .bareRow()
-            } else {
-                ForEach(apps) { app in
-                    CatalogEntry(app: app, get: get)
+            if let feed {
+                if !query.isEmpty && completedSearch != key {
+                    ProgressView("Searching…").bareRow()
+                } else {
+                    results(query.isEmpty ? feed.apps : matches, isEmptyFeed: feed.apps.isEmpty)
                 }
             }
         }
@@ -368,10 +385,19 @@ private struct SourceAppsView: View {
         }
         .searchable(text: $search, prompt: "App, developer or bundle ID")
         .refreshable { await loader.refresh(source) }
-        .task {
-            if loader.feeds[source.id] == nil && loader.failures[source.id] == nil {
-                await loader.refresh(source)
-            }
+        .task(id: key) {
+            // One debounced search per list, not a filter for each row or refresh event.
+            guard completedSearch != key else { return }
+            limit = 100
+            if let feed, !query.isEmpty {
+                do {
+                    try await Task.sleep(nanoseconds: 180_000_000)
+                    let results = try await feed.matches(query)
+                    try Task.checkCancellation()
+                    matches = results
+                } catch { return }
+            } else { matches = [] }
+            completedSearch = key
         }
         .alert(item: $pendingRemoval) { request in
             request.alert { ids in if remove(ids) { dismiss() } }
@@ -398,6 +424,24 @@ private struct SourceAppsView: View {
             .signerList()
             .navigationTitle("App Details")
             .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    /// Only present the first page to SwiftUI, even if a source has 11,000 apps.
+    /// Subsequent pages are local, and searching always covers the entire feed.
+    @ViewBuilder private func results(_ apps: [SourceApp], isEmptyFeed: Bool) -> some View {
+        if apps.isEmpty {
+            EmptyMessage(symbol: "magnifyingglass", title: isEmptyFeed ? "No apps yet" : "No matches",
+                         detail: isEmptyFeed ? "Pull down to refresh this source." : "Try another name, developer or bundle ID.")
+                .bareRow()
+        } else {
+            let pageEnd = limit
+            ForEach(apps.prefix(pageEnd)) { app in CatalogEntry(app: app, get: get) }
+            if apps.count > pageEnd {
+                Button("Show More Apps") { limit = pageEnd + 100 }
+                    .id(pageEnd)
+                    .onAppear { if limit == pageEnd { limit += 100 } }
+            }
         }
     }
 
@@ -438,7 +482,7 @@ private struct CatalogEntry: View {
     @ObservedObject private var updates = Updates.shared
 
     var body: some View {
-        let have = loader.installed(app, in: store.library)
+        let have = store.newestByBundle[app.bundleID]
         let newer = have.map { Version.isNewer(app.version, than: $0.version) } ?? false
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 10))
         layout {
