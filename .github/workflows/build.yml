@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main, maipa-g/redesign-signer-around-my-apps-and-fd9a2c99]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
