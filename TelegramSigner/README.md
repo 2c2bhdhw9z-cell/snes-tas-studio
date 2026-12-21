@@ -1,5 +1,7 @@
 # TelegramSigner — private, self-hosted IPA signing
 
+For a public bot, use the [public Mini App](Public/README.md) instead. Do not share this worker’s identity or run both with the same bot.
+
 A standalone SwiftPM executable using the existing [SignKit](../Packages/SignKit) library. Keep the two directories in the same relative layout. No iPhone app changes, public listener, webhook, installation service, accounts or payments. Run **one instance per dedicated bot**, for one trusted owner only.
 
 **Privacy:** Telegram bot chats are not end-to-end encrypted. Telegram receives and may retain both IPAs. The returned file contains the *full provisioning profile* (possibly registered device IDs), public certificates and signed entitlements. It can be saved and shared; keep it private. The service never exports the private key, sends a standalone certificate or accepts signing material through chat. Never upload secrets, including inside an IPA. Use local signing instead if this disclosure isn't acceptable.

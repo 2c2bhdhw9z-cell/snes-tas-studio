@@ -2,7 +2,7 @@
 
 An iPhone app that signs other iPhone apps, on the phone, with no computer.
 
-Everything here is written from scratch. The signing engine is ours — not zsign,
+The iPhone app’s signing engine is ours — not zsign,
 which every other on-device signer (ESign, GBox, Feather, KSign, VexSign, ProSign)
 runs underneath. See [docs/RESEARCH.md](docs/RESEARCH.md) for what the others do and
 how that was worked out, and [docs/PLAN.md](docs/PLAN.md) for where this is going.
@@ -49,7 +49,12 @@ most of the second.
   provisioning profile (not proof of this phone’s ID), or request a live reading through
   iOS Settings. The local callback stays on the phone. Return to Signer to check the result.
 
-## Optional Telegram companion
+## Telegram options
+
+[Public SignerKit Mini App](TelegramSigner/Public/README.md) runs a browser build of
+zsign-rs on each visitor’s device. It’s separate from the iOS code and doesn’t give
+visitors access to the private worker. Cloudflare Pages works without Telegram Serverless.
+
 
 [TelegramSigner](TelegramSigner/README.md) is a separate, self-hosted, single-owner bot for
 small developer builds. It reuses SignKit, not the iPhone app or its storage. Signing keys

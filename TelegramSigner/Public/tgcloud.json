@@ -1,0 +1,6 @@
+{
+  "static": {
+    "source": "dist",
+    "headers": [{"path":"/*", "set":{"Referrer-Policy":"no-referrer","Cache-Control":"no-store"}}]
+  }
+}

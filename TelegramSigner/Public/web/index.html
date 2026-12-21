@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-APP_DIGEST' 'wasm-unsafe-eval'; worker-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>SignerKit · On-device signing</title>
+  <link rel="icon" href="data:,">
+  <style>/* STYLE */</style>
+</head>
+<body>
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute"><defs>
+    <symbol id="cube" viewBox="0 0 24 24"><path d="M12 2 2.8 7v10L12 22l9.2-5V7L12 2Zm0 20V12m9.2-5L12 12 2.8 7m4.5-2.5 9.2 5v3"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M11 13a6.5 6.5 0 1 1 3 3l-2 2H9v3H3v-4l6-6"/><circle cx="17" cy="7" r="1"/></symbol>
+    <symbol id="seal" viewBox="0 0 24 24"><path d="m5 7 1-3 3-.3 3-2 3 2 3 .3 1 3 2.6 2-1 3 1 3-2.6 2-1 3-3 .3-3 2-3-2-3-.3-1-3-2.6-2 1-3-1-3L5 7Zm3.5 5 2.3 2.5 4.9-5"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="tick" viewBox="0 0 24 24"><path d="m4 13 5 5L20 6"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+  </defs></svg>
+  <main>
+    <header>
+      <div class="brand"><span class="mark"><svg viewBox="0 0 30 30" aria-hidden="true"><path d="M6 22c7-4 17-20 14-18C13 7 6 22 12 21c5-1 8-9 6-6-4 9 0 5 6 4M6 25l18-2"/></svg></span> SignerKit</div>
+      <span class="pill"><svg aria-hidden="true"><use href="#lock"/></svg> On device</span>
+    </header>
+    <nav aria-label="Action"><button id="sign" aria-pressed="true">Sign IPA</button><button id="check" aria-pressed="false">Check P12</button></nav>
+    <section id="editor">
+      <h1 id="heading">Sign an app</h1>
+      <p id="intro">Choose your developer build and signing files. Nothing is uploaded.</p>
+      <form id="job" autocomplete="off">
+        <fieldset id="inputs">
+          <div class="line"><h2 id="filesHeading">Signing files</h2><button type="button" class="quiet" id="clearFiles">Clear</button></div>
+          <div class="group">
+            <label class="row" id="ipaRow">
+              <span class="icon blue"><svg aria-hidden="true"><use href="#cube"/></svg></span>
+              <span class="info">App file<span class="sub">.ipa · Up to 64 MiB</span></span>
+              <svg aria-hidden="true" class="state"><use href="#plus"/></svg>
+              <input type="file" id="ipa" aria-label="Choose your IPA" required>
+            </label>
+            <label class="row">
+              <span class="icon amber"><svg aria-hidden="true"><use href="#key"/></svg></span>
+              <span class="info">Signing identity<span class="sub">.p12 or .pfx</span></span>
+              <svg aria-hidden="true" class="state"><use href="#plus"/></svg>
+              <input type="file" id="keyFile" aria-label="Choose your P12" required>
+            </label>
+            <label class="row" id="profileRow">
+              <span class="icon mint"><svg aria-hidden="true"><use href="#seal"/></svg></span>
+              <span class="info">Provisioning profile<span class="sub">.mobileprovision</span></span>
+              <svg aria-hidden="true" class="state"><use href="#plus"/></svg>
+              <input type="file" id="profile" aria-label="Choose your provisioning profile" required>
+            </label>
+          </div>
+          <label for="passphrase" class="title">P12 password</label>
+          <div class="group secret">
+            <svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="passphrase" type="password" placeholder="If your P12 has one" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="1024">
+            <button class="quiet" id="reveal" type="button">Show</button>
+          </div>
+          <label class="consent"><input id="agree" type="checkbox" required><span id="confirmation">I’m authorized to sign this app with this identity.</span></label>
+        </fieldset>
+        <button class="action" id="runJob" disabled><span id="verb">Sign IPA</span><svg aria-hidden="true"><use href="#arrow"/></svg></button>
+        <button type="button" class="quiet wide" id="cancel" hidden>Cancel</button>
+      </form>
+    </section>
+    <p id="status" role="status" aria-live="polite" tabindex="-1"></p>
+    <section id="result" hidden>
+      <div class="success"><svg aria-hidden="true"><use href="#tick"/></svg></div>
+      <h1 id="resultTitle"></h1><p id="detail"></p>
+      <button type="button" id="share" class="action">Share or save to Files</button>
+      <a id="save" download="Signed.ipa" class="action">Download signed IPA</a>
+      <button type="button" id="again" class="quiet wide">Start over</button>
+    </section>
+    <details><summary>Privacy &amp; compatibility</summary>
+      <p>Only use a copy you trust. Signing runs locally in this page. No bot messages, analytics, uploads or saved identities. Never send your keys in chat.</p>
+      <p>Use an Apple-issued profile matching your certificate, app and device. This tool doesn’t check online revocation, register devices or install apps. The signed IPA includes your profile and may expose device IDs. Keep it private.</p>
+      <p>Use smaller exports on phones. If this browser cannot save files, open the same trusted page in Safari before selecting anything. Closing the page clears the current job.</p>
+      <button type="button" class="quiet" id="licenses">Open-source notices</button><pre id="notices" hidden></pre>
+    </details>
+    <noscript>JavaScript is required for local signing.</noscript>
+  </main>
+  <script type="text/plain" id="engine">ENGINE_BYTES</script>
+  <script type="text/plain" id="worker">WORKER_SOURCE</script>
+  <script type="text/plain" id="credits">LICENSE_BYTES</script>
+  <script>APP_SOURCE</script>
+</body>
+</html>
