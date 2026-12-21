@@ -1,408 +1,434 @@
 import SwiftUI
 import Combine
 import UIKit
-import UniformTypeIdentifiers
-import SignKit
 
-/// The apps on this phone, and signing them — one screen.
-///
-/// There used to be a separate Sign tab that opened with nothing chosen. Signing now starts
-/// from the list: tap Sign on an app, or "Sign an app" at the top to pick a file first.
+/// The first tab is the library. Signing starts from a specific copy, never a second picker.
 struct LibraryView: View {
     @EnvironmentObject var store: Store
     @ObservedObject private var loader = SourceLoader.shared
     @ObservedObject private var updates = Updates.shared
     @State private var path: [Route] = []
     @State private var banner: String?
-    // Choosing several apps at once. Kept by ID so a list that re-orders (an app added or
-    // signed while choosing) never deletes the wrong row.
+    @State private var search = ""
+    @State private var filter = Filter.all
+    @State private var sort = Sort.recent
     @State private var selecting = false
-    @State private var picked: Set<UUID> = []
-    @State private var confirmingDelete = false
+    @State private var picked = Set<UUID>()
+    @State private var deletion: [LibraryApp] = []
+    let openSources: () -> Void
 
-    /// Where the list can go. Only one place so far: the Sign screen, on an app or on nothing.
     enum Route: Hashable {
         case sign(LibraryApp?)
+        case certificates
+    }
+
+    enum Filter: String, CaseIterable {
+        case all = "All", imported = "Imported", signed = "Signed", updates = "Updates"
+    }
+
+    enum Sort: String, CaseIterable {
+        case recent = "Recent", name = "Name", size = "Size"
+    }
+
+    var visible: [LibraryApp] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = store.library.filter { app in
+            guard query.isEmpty || [app.name, app.bundleID, app.sourceName ?? ""].contains(where: {
+                $0.localizedStandardContains(query)
+            }) else { return false }
+            switch filter {
+            case .all: return true
+            case .imported: return !app.isSigned
+            case .signed: return app.isSigned
+            case .updates: return loader.update(for: app) != nil
+            }
+        }
+        switch sort {
+        case .recent: return matches
+        case .name: return matches.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        case .size: return matches.sorted { $0.bytes > $1.bytes }
+        }
     }
 
     var body: some View {
         NavigationStack(path: $path) {
             Group {
                 if store.library.isEmpty {
-                    emptyState
+                    welcome
                 } else {
-                    list
+                    library(visible)
                 }
             }
-            .navigationTitle("My apps")
+            .navigationTitle("My Apps")
             .navigationDestination(for: Route.self) { route in
                 switch route {
-                case .sign(let app):
-                    SignView(preselected: app)
+                case .sign(let app): SignView(preselected: app)
+                case .certificates: CertificatesView()
                 }
             }
-            // Each piece of the top and bottom is its own property below. Put them all inline
-            // and Swift gives up with "unable to type-check this expression in reasonable time".
             .toolbar { toolbar }
-            .safeAreaInset(edge: .bottom, spacing: 0) { bottomBar }
-            .alert(deleteTitle, isPresented: $confirmingDelete) {
-                Button("Delete", role: .destructive) { deletePicked() }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Notice(text: $updates.error, isError: true)
+                    Notice(text: $banner)
+                    if selecting { selectionBar }
+                }
+            }
+            .alert(deletion.count == 1 ? "Remove \(deletion.first?.name ?? "app")?" : "Remove \(deletion.count) apps?",
+                   isPresented: Binding(get: { !deletion.isEmpty }, set: { if !$0 { deletion = [] } }),
+                   presenting: deletion) { apps in
+                Button("Remove", role: .destructive) { remove(apps) }
                 Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("The signed copy is removed from this phone. Apps that came from a source "
-                     + "can be downloaded again; ones you added yourself will need the file "
-                     + "put back on the File tab.")
+            } message: { _ in
+                Text("This deletes private copies from My Apps. Originals in Files and apps installed on your device stay in place.")
             }
-            .overlay(alignment: .bottom) { toast }
-            .onReceive(NotificationCenter.default.publisher(for: .signThisApp)) { _ in
-                openSignScreen()
+            .onChange(of: store.library.isEmpty) { empty in
+                if empty { resetFilters(); stopSelecting() }
             }
-            // Covers the cold-launch case: the File tab asked before this screen existed.
-            .task { if store.pendingSign != nil { openSignScreen() } }
-            .onChange(of: store.pendingSign) { _ in openSignScreen() }
         }
+        // Observe on the stack, not its root list, which may be offscreen on a pushed route.
+        .onAppear { openSignScreen() }
+        .onChange(of: store.pendingSign) { _ in openSignScreen() }
     }
 
-    /// Opens the Sign screen on the app the File tab (or a Shortcut) asked for, if any.
-    /// Falls back to the newest app so an older request still lands somewhere sensible.
-    func openSignScreen() {
+    // A file, a source or a Shortcut can ask before the library is visible.
+    private func openSignScreen() {
         guard let wanted = store.pendingSign else { return }
         store.pendingSign = nil
         stopSelecting()
-        let chosen = store.library.first { $0.id == wanted } ?? store.library.first
-        path = [.sign(chosen)]
+        path = [.sign(store.library.first { $0.id == wanted })]
     }
 
-    /// The top bar. One `ToolbarItemGroup` returned directly: a `@ToolbarContentBuilder`
-    /// property cannot hold bare `Button`s, only `ToolbarContent`.
-    var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
+    private var toolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
             if !store.library.isEmpty {
                 Button(selecting ? "Done" : "Select") {
                     if selecting { stopSelecting() } else { selecting = true }
                 }
             }
             if !selecting {
-                Button {
-                    DocumentPicker.present { urls in
-                        guard !urls.isEmpty else { return }
-                        ImportCoordinator.shared.take(urls)
-                    }
+                Menu {
+                    Button(action: importFiles) { Label("Import Files", systemImage: "tray.and.arrow.down") }
+                    Button { path.append(.sign(nil)) } label: { Label("Sign a File", systemImage: "signature") }
+                    Button(action: openSources) { Label("Browse Sources", systemImage: "globe") }
+                    Button { path.append(.certificates) } label: { Label("Certificates", systemImage: "checkmark.seal") }
                 } label: {
-                    Label("Add an app", systemImage: "plus")
+                    Label("Add to My Apps", systemImage: "plus.circle.fill").font(.title2)
                 }
             }
         }
     }
 
-    @ViewBuilder
-    var bottomBar: some View {
-        if selecting {
-            SelectionBar(count: pickedCount, unit: "app", allOn: allPicked,
-                         selectAll: selectAll, delete: { confirmingDelete = true })
+    private func importFiles() {
+        DocumentPicker.present { urls in
+            guard !urls.isEmpty else { return }
+            resetFilters()
+            ImportCoordinator.shared.take(urls)
         }
     }
 
-    @ViewBuilder
-    var toast: some View {
-        if let banner {
-            Text(banner)
-                .font(.callout)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.bottom, 12)
-                .task {
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    self.banner = nil
-                }
-        }
+    private func resetFilters() {
+        filter = .all
+        search = ""
     }
 
-    /// How many apps are picked, and whether that is all of them. Computed here rather than
-    /// inline so the body stays something the type checker can follow.
-    var pickedCount: Int { store.library.picked(picked).count }
-
-    var allPicked: Bool {
-        !store.library.isEmpty && store.library.allSatisfy { picked.contains($0.id) }
-    }
-
-    var deleteTitle: String {
-        pickedCount == 1 ? "Delete 1 app?" : "Delete \(pickedCount) apps?"
-    }
-
-    /// A file tapped on the File tab with "Sign this app" lands here.
-    // MARK: - choosing several
-
-    func toggle(_ app: LibraryApp) {
-        if picked.contains(app.id) { picked.remove(app.id) } else { picked.insert(app.id) }
-    }
-
-    func stopSelecting() {
-        selecting = false
-        picked = []
-    }
-
-    func selectAll() {
-        if !store.library.isEmpty, store.library.allSatisfy({ picked.contains($0.id) }) {
-            picked = []
-        } else {
-            picked = Set(store.library.map(\.id))
-        }
-    }
-
-    /// Deletes every picked app in one pass. The list is copied first: `deleteApp` publishes a
-    /// change to `store.library`, and walking it while it changes is how the wrong row gets
-    /// removed.
-    func deletePicked() {
-        let doomed = store.library.picked(picked)
-        doomed.forEach(store.deleteApp)
-        stopSelecting()
-        if !doomed.isEmpty {
-            banner = "Deleted \(doomed.count) app" + (doomed.count == 1 ? "" : "s")
-        }
-    }
-
-    /// Apps with a newer version waiting in one of the sources.
-    var updatable: [LibraryApp] {
-        store.library.filter { loader.update(for: $0) != nil }
-    }
-
-    var list: some View {
+    private var welcome: some View {
         List {
-            if !selecting {
-                Section {
-                    Button {
-                        path.append(.sign(nil))
-                    } label: {
-                        Label("Sign an app", systemImage: "signature")
-                            .font(.body.weight(.medium))
-                    }
-                }
+            Section {
+                StartPanel(symbol: "seal", title: "Add your first app",
+                           detail: "Choose an IPA from Files to customize, sign and install it on this device.",
+                           actionTitle: "Import IPA", actionSymbol: "tray.and.arrow.down.fill", action: importFiles)
+                    .bareRow()
             }
-            if let problem = updates.error {
+            Section {
+                NavigationLink(value: Route.certificates) {
+                    ToolLabel(symbol: "checkmark.seal.fill",
+                              title: store.selectedCertificate == nil ? "Set up signing" : "Certificates",
+                              detail: store.selectedCertificate?.title ?? "Import a .p12 and provisioning profile.",
+                              color: Ink.good)
+                }
+                Button(action: openSources) {
+                    HStack {
+                        ToolLabel(symbol: "globe", title: "Browse Sources", detail: "Find apps in a repository.")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain)
+            }
+        }
+        .signerList()
+    }
+
+    private func library(_ apps: [LibraryApp]) -> some View {
+        List {
+            if !selecting && search.isEmpty {
                 Section {
-                    Label(problem, systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.red)
-                    Button("OK") { updates.error = nil }
-                        .font(.caption)
+                    Button { path.append(.certificates) } label: {
+                        IdentityStrip(cert: store.selectedCertificate)
+                    }.buttonStyle(.plain).bareRow()
                 }
             }
             Section {
-                ForEach(store.library) { app in
-                    row(app)
-                }
-                .onDelete { indexes in
-                    indexes.map { store.library[$0] }.forEach(store.deleteApp)
+                if apps.isEmpty {
+                    VStack(spacing: 0) {
+                        EmptyMessage(symbol: search.isEmpty ? "square.stack" : "magnifyingglass",
+                                     title: search.isEmpty ? emptyTitle : "No matching apps",
+                                     detail: search.isEmpty && filter == .updates ? "Pull down to check your sources." : "Try a different search or filter.")
+                        Button("Show All Apps", action: resetFilters).buttonStyle(RowActionStyle())
+                    }.padding(.bottom, 16)
+                } else {
+                    ForEach(apps) { app in row(app) }
                 }
             } header: {
-                HStack {
-                    Text("\(store.library.count) app" + (store.library.count == 1 ? "" : "s"))
-                    if !updatable.isEmpty {
-                        Text("· \(updatable.count) update" + (updatable.count == 1 ? "" : "s"))
-                            .foregroundStyle(.tint)
-                    }
-                }
+                filters(count: apps.count)
             }
+        }
+        .signerList()
+        .searchable(text: $search, prompt: "App, bundle ID or source")
+        .refreshable { await loader.refreshAll(store.sources) }
+        .onChange(of: search) { _ in picked.removeAll() }
+        .onChange(of: filter) { _ in picked.removeAll() }
+    }
+
+    private var emptyTitle: String {
+        switch filter {
+        case .all: return "No apps"
+        case .imported: return "No imported apps"
+        case .signed: return "No signed copies"
+        case .updates: return "No updates available"
         }
     }
 
-    /// One app in the list. Its own function, with the menu in a separate property, for the
-    /// same reason the body was split: as one expression Swift's type checker gives up.
-    @ViewBuilder
-    func row(_ app: LibraryApp) -> some View {
-        Group {
-            if selecting {
-                Button {
-                    toggle(app)
-                } label: {
-                    HStack(spacing: 10) {
-                        SelectionCheck(isOn: picked.contains(app.id))
-                        AppRow(app: app, blocked: true, choosing: true,
-                               sign: {}, install: {}, updateNow: {})
-                    }
-                }
-                .buttonStyle(.plain)
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    private func filters(count: Int) -> some View {
+        VStack(spacing: 10) {
+            if textSize.isAccessibilitySize {
+                filterPicker.pickerStyle(.menu)
             } else {
-                AppRow(app: app,
-                       offer: loader.update(for: app),
-                       busy: updates.isBusy(with: app.bundleID),
-                       stage: updates.stage,
-                       fraction: updates.runner.isRunning ? updates.runner.fraction : nil,
-                       // One update at a time: signing a big app uses the whole phone.
-                       blocked: updates.isBusy && !updates.isBusy(with: app.bundleID),
-                       sign: { path.append(.sign(app)) },
-                       install: { store.pendingInstall = app },
-                       updateNow: {
-                           guard let offer = loader.update(for: app) else { return }
-                           Task { await updates.run(offer, replacing: app) }
-                       })
+                filterPicker.pickerStyle(.segmented)
             }
+            HStack {
+                Text(count == 1 ? "1 app" : "\(count) apps").font(.subheadline.weight(.medium))
+                Spacer()
+                Menu {
+                    Picker("Sort by", selection: $sort) {
+                        ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                } label: {
+                    Label(sort.rawValue, systemImage: "arrow.up.arrow.down")
+                        .font(.subheadline.weight(.medium))
+                }
+                .accessibilityLabel("Sort by \(sort.rawValue)")
+            }
+            .padding(.horizontal, 4)
         }
-        .contextMenu { menu(app) }
+        .textCase(nil)
+        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 9, trailing: 0))
+    }
+
+    private var filterPicker: some View {
+        Picker("Filter apps", selection: $filter) {
+            ForEach(Filter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+        }
     }
 
     @ViewBuilder
-    func menu(_ app: LibraryApp) -> some View {
+    private func row(_ app: LibraryApp) -> some View {
+        let busy = updates.isBusy(with: app.bundleID)
+        let offer = loader.update(for: app)
+        let info = LibraryLabel(app: app, offer: offer, stage: busy ? updates.stage : nil,
+                                fraction: busy && updates.runner.isRunning ? updates.runner.fraction : nil)
         if selecting {
             Button {
-                toggle(app)
+                if !picked.insert(app.id).inserted { picked.remove(app.id) }
             } label: {
-                Label(picked.contains(app.id) ? "Leave this one out" : "Pick this one",
-                      systemImage: picked.contains(app.id) ? "circle" : "checkmark.circle")
+                HStack(spacing: 10) {
+                    SelectionCheck(isOn: picked.contains(app.id))
+                    info
+                }.contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(picked.contains(app.id) ? .isSelected : [])
         } else {
-            if let offer = loader.update(for: app) {
-                Button {
-                    Task { await updates.run(offer, replacing: app) }
-                } label: {
-                    Label("Update to \(offer.version)", systemImage: "arrow.down.circle")
-                }
-                .disabled(updates.isBusy)
+            let layout = textSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                                                     : AnyLayout(HStackLayout(spacing: 8))
+            layout {
+                Button { path.append(.sign(app)) } label: { info }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Open signing options")
+                HStack(spacing: 0) {
+                    if busy {
+                        if updates.runner.isRunning {
+                            Text(updates.runner.fraction, format: .percent.precision(.fractionLength(0)))
+                                .font(.subheadline.monospacedDigit()).foregroundStyle(Ink.accent)
+                        } else { ProgressView().accessibilityLabel(updates.stage ?? "Updating") }
+                    } else if let offer {
+                        Button("Update") { update(app, offer: offer) }
+                            .buttonStyle(RowActionStyle()).disabled(updates.isBusy || loader.downloadProgress != nil)
+                    } else if app.isSigned {
+                        Button("Install") { store.pendingInstall = app }.buttonStyle(RowActionStyle())
+                    } else {
+                        Button("Sign") { path.append(.sign(app)) }.buttonStyle(RowActionStyle())
+                    }
+                    Menu { actions(app, offer: offer) } label: {
+                        Image(systemName: "ellipsis").font(.headline)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("More actions for \(app.name)")
+                }.layoutPriority(1)
             }
-            Button {
-                path.append(.sign(app))
-            } label: {
-                Label(app.isSigned ? "Sign again" : "Sign", systemImage: "signature")
-            }
-            if app.isSigned {
-                Button {
-                    store.pendingInstall = app
-                } label: {
-                    Label("Install", systemImage: "arrow.down.app")
-                }
-            }
-            Button(role: .destructive) {
-                store.deleteApp(app)
-            } label: {
-                Label("Delete", systemImage: "trash")
+            .padding(.vertical, 4)
+            .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 0))
+            .contextMenu { actions(app, offer: offer) }
+            .swipeActions(allowsFullSwipe: false) {
+                Button(role: .destructive) { deletion = [app] } label: { Label("Remove", systemImage: "trash") }
             }
         }
     }
 
-    var emptyState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "square.stack.3d.up")
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
-            Text("No apps yet")
-                .font(.headline)
-            Text("Tap + and pick anything — an app file, your certificate, your profile. "
-                 + "Nothing will be greyed out. They each go where they belong.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            Button {
-                path.append(.sign(nil))
-            } label: {
-                Label("Sign an app", systemImage: "signature")
-            }
-            .buttonStyle(.borderedProminent)
+    private func update(_ app: LibraryApp, offer: SourceApp) {
+        Task {
+            guard loader.downloadProgress == nil, !updates.isBusy else { return }
+            await updates.run(offer, replacing: app)
         }
     }
 
-    func friendly(_ e: Error) -> String {
-        (e as? SignKitError)?.description ?? e.localizedDescription
+    @ViewBuilder
+    private func actions(_ app: LibraryApp, offer: SourceApp?) -> some View {
+        if let offer {
+            Button { update(app, offer: offer) } label: {
+                Label("Update to \(offer.version)", systemImage: "arrow.down.circle")
+            }.disabled(updates.isBusy || loader.downloadProgress != nil)
+        }
+        Button { path.append(.sign(app)) } label: {
+            Label(app.isSigned ? "Sign Again" : "Sign", systemImage: "signature")
+        }
+        if app.isSigned {
+            Button { store.pendingInstall = app } label: { Label("Install", systemImage: "arrow.down.app") }
+        }
+        Button { UIPasteboard.general.string = app.bundleID; banner = "Bundle ID copied" } label: {
+            Label("Copy Bundle ID", systemImage: "doc.on.doc")
+        }
+        ShareLink(item: app.fileURL) { Label("Share IPA", systemImage: "square.and.arrow.up") }
+        Button(role: .destructive) { deletion = [app] } label: { Label("Remove", systemImage: "trash") }
+    }
+
+    private var selectionBar: some View {
+        let shown = visible
+        let chosen = shown.picked(picked)
+        let all = !shown.isEmpty && chosen.count == shown.count
+        return SelectionBar(count: chosen.count, unit: "app", allOn: all,
+                            selectAll: { picked = all ? [] : Set(shown.map(\.id)) },
+                            delete: { deletion = chosen })
+    }
+
+    private func stopSelecting() {
+        selecting = false
+        picked.removeAll()
+    }
+
+    private func remove(_ apps: [LibraryApp]) {
+        let confirmed = store.library.picked(Set(apps.map(\.id)))
+        confirmed.forEach(store.deleteApp)
+        stopSelecting()
+        banner = confirmed.count == 1 ? "Removed 1 app" : "Removed \(confirmed.count) apps"
     }
 }
 
-struct AppRow: View {
+private struct IdentityStrip: View {
+    @EnvironmentObject private var store: Store
+    let cert: StoredCertificate?
+
+    private var status: String {
+        guard let cert else { return "Add a certificate and profile" }
+        guard cert.isUsable else { return cert.statusWord }
+        guard let profile = store.profile(for: cert) else { return "Missing provisioning profile" }
+        if let end = profile.expires, end < Date() { return "Profile expired" }
+        let expiry = cert.expires.map { " · Expires " + $0.formatted(date: .abbreviated, time: .omitted) } ?? ""
+        return cert.statusWord + expiry
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Seal(size: 42)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(cert?.title ?? "Set up signing").font(.headline).lineLimit(2)
+                Text(status).font(.subheadline).foregroundStyle(.white.opacity(0.92))
+            }
+            Spacer(minLength: 0)
+            Image(systemName: "chevron.right").font(.subheadline.bold()).accessibilityHidden(true)
+        }
+        .multilineTextAlignment(.leading)
+        .padding(18)
+        .foregroundStyle(.white)
+        .background(Ink.wash)
+        .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
+        .accessibilityHint("Manage certificates")
+    }
+}
+
+private struct LibraryLabel: View {
     let app: LibraryApp
-    /// A newer version waiting in a source, if there is one.
-    var offer: SourceApp? = nil
-    var busy: Bool = false
-    var stage: String? = nil
-    var fraction: Double? = nil
-    /// Another app's update is running, so this one cannot start yet.
-    var blocked: Bool = false
-    /// True while several apps are being chosen: the row's own buttons step aside so the
-    /// whole row is one tap.
-    var choosing: Bool = false
-    let sign: () -> Void
-    let install: () -> Void
-    var updateNow: () -> Void = {}
+    let offer: SourceApp?
+    let stage: String?
+    let fraction: Double?
 
     var body: some View {
         HStack(spacing: 12) {
             AppIcon(url: app.iconURL)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(app.name).font(.body.weight(.medium))
-                Text("\(app.version.isEmpty ? "no version" : app.version) · \(app.sizeText)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if busy {
-                    if let stage {
-                        Text(stage).font(.caption2).foregroundStyle(.tint).lineLimit(1)
-                    }
-                    if let fraction {
-                        ProgressView(value: fraction).frame(maxWidth: 160)
-                    }
-                } else if let offer {
-                    Text("\(offer.version) waiting"
-                         + (offer.sizeText.map { " · \($0)" } ?? ""))
-                        .font(.caption2)
-                        .foregroundStyle(.tint)
-                } else if let from = app.sourceName {
-                    // Where it came from matters more than its ID once it came from somewhere.
-                    Text("from \(from)")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name).font(.headline).lineLimit(2)
+                Text(app.sourceName ?? app.bundleID).font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Text([app.version, app.sizeText].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                if let stage {
+                    Text(stage).font(.caption).foregroundStyle(Ink.accent)
+                    if let fraction { ProgressView(value: fraction) }
                 } else {
-                    Text(app.bundleID)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+                    Label(app.isSigned ? "Signed" : "Imported", systemImage: app.isSigned ? "checkmark.seal.fill" : "tray.fill")
+                        .font(.caption.weight(.medium)).foregroundStyle(app.isSigned ? Ink.good : Color.secondary)
+                    if let offer {
+                        Text("Version \(offer.version) available").font(.caption).foregroundStyle(Ink.accent)
+                    }
                 }
             }
-            Spacer()
-            if choosing {
-                EmptyView()
-            } else if busy {
-                ProgressView()
-            } else if offer != nil {
-                Button("Update", action: updateNow)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(blocked)
-            } else if app.isSigned {
-                Button("Install", action: install)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-            } else {
-                Button("Sign", action: sign)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(app.bundleID)
     }
 }
 
-/// An app's icon in a row. Reading and decoding happens once, off the main thread
-/// (see `IconCache`); the row body only draws what is already there.
+/// Cached images are decoded off the main thread. Keep the placeholder the same size.
 struct AppIcon: View {
     let url: URL?
+    var size: CGFloat = 52
     @State private var image: UIImage?
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: size * 0.23, style: .continuous)
         Group {
             if let image {
-                Image(uiImage: image).resizable()
+                Image(uiImage: image).resizable().scaledToFill()
             } else {
-                Image(systemName: "app.dashed").resizable().foregroundStyle(.secondary)
+                SymbolTile(symbol: "square.stack.3d.up.fill", size: size)
             }
         }
-        .frame(width: 44, height: 44)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(width: size, height: size)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+        .accessibilityHidden(true)
         .task(id: url) {
-            guard let url else {
-                image = nil
-                return
-            }
-            if let hit = IconCache.shared.cached(url) {
-                image = hit
-            } else {
-                image = await IconCache.shared.load(url)
+            guard let url else { image = nil; return }
+            image = IconCache.shared.cached(url)
+            if image == nil {
+                let loaded = await IconCache.shared.load(url)
+                if !Task.isCancelled { image = loaded }
             }
         }
     }

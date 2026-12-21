@@ -54,6 +54,7 @@ final class InstallServer: ObservableObject {
             payloadSize = (try? FileManager.default.attributesOfItem(atPath: ipa.path)[.size] as? Int) ?? 0
             icon = iconPNG
             let p = try await startListener(route: route)
+            guard !Task.isCancelled else { return }
             port = p
             let base: String
             switch route {
@@ -74,6 +75,7 @@ final class InstallServer: ObservableObject {
             // server would (correctly) refuse its own certificate.
             if case .helper = route {
                 try await checkWeAnswer(port: p)
+                guard !Task.isCancelled else { return }
             }
 
             let manifestURL: String
@@ -85,12 +87,14 @@ final class InstallServer: ObservableObject {
                 manifestURL = try await helperManifestURL(helper, ipaURL: "\(base)/app.ipa",
                                                           bundleID: bundleID, version: version, title: title)
             }
+            guard !Task.isCancelled else { return }
             let link = "itms-services://?action=download-manifest&url="
                 + manifestURL.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
             stage = .askedIOS
             note("Asked iOS to install")
             await open(link)
         } catch {
+            guard !Task.isCancelled else { return }
             stage = .failed(friendly(error))
             note("Could not start: \(friendly(error))")
             stop()
@@ -132,6 +136,7 @@ final class InstallServer: ObservableObject {
             // the listener says it is ready, and the port is one we chose ourselves.
             var lastError: Error?
             for candidate in InstallServer.ports {
+                try Task.checkCancellation()
                 guard let port = NWEndpoint.Port(rawValue: candidate) else { continue }
                 do {
                     // Loopback only, and pinned to the SAME port the manifest is about to
@@ -145,16 +150,26 @@ final class InstallServer: ObservableObject {
                         params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
                     }
                     let l = try NWListener(using: params, on: port)
-                    l.newConnectionHandler = { [weak self] conn in
-                        Task { @MainActor in self?.handle(conn) }
+                    l.newConnectionHandler = { [weak self, weak l] conn in
+                        Task { @MainActor in
+                            guard let self, let l, self.listener === l else { conn.cancel(); return }
+                            self.handle(conn)
+                        }
                     }
-                    if try await InstallServer.waitUntilReady(l) {
-                        listener = l
+                    // Stop can arrive while waiting for the port. Don't let a late
+                    // callback reclaim the listener or launch a cancelled install.
+                    listener = l
+                    let ready = try await InstallServer.waitUntilReady(l)
+                    guard !Task.isCancelled, listener === l else { l.cancel(); throw CancellationError() }
+                    if ready {
                         // The port the listener really reports beats the one we hoped for,
                         // so a manifest can never point where the server is not.
                         return l.port?.rawValue ?? candidate
                     }
+                    listener = nil
                     l.cancel()
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     lastError = error
                 }
@@ -234,6 +249,7 @@ final class InstallServer: ObservableObject {
     }
 
     private func respond(method: String, to path: String, request: String, on conn: NWConnection) {
+        guard connections.contains(where: { $0 === conn }) else { return }
         func send(_ body: Data, _ type: String) {
             var head = "HTTP/1.1 200 OK\r\n"
             head += "Content-Type: \(type)\r\n"
@@ -299,6 +315,7 @@ final class InstallServer: ObservableObject {
                 try? handle.close()
                 conn.send(content: nil, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
                 Task { @MainActor in
+                    guard self.connections.contains(where: { $0 === conn }) else { return }
                     // A partial request may be followed by another one. Only call it
                     // handed off once iOS reached the end of the app.
                     if end + 1 >= self.payloadSize {
@@ -314,15 +331,19 @@ final class InstallServer: ObservableObject {
                     try? handle.close()
                     conn.cancel()
                     Task { @MainActor in
-                        self?.stage = .failed("iOS stopped downloading the app")
-                        self?.stop()
+                        guard let self, self.connections.contains(where: { $0 === conn }) else { return }
+                        self.stage = .failed("iOS stopped downloading the app")
+                        self.stop()
                     }
                     return
                 }
                 remaining -= chunk.count
                 sent += chunk.count
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.connections.contains(where: { $0 === conn }) else {
+                        try? handle.close()
+                        return
+                    }
                     self.bytesSent = start + sent
                     if self.payloadSize > 0 {
                         self.stage = .downloading(min(1, Double(self.bytesSent) / Double(self.payloadSize)))

@@ -44,14 +44,16 @@ final class UDIDReader: ObservableObject {
             // waitUntilReady starts the listener and waits for it to accept connections.
             // The profile is opened only after that, so iOS is never sent to an address
             // that is not listening yet.
-            guard try await InstallServer.waitUntilReady(l) else {
-                l.cancel()
-                isWaiting = false
+            // Retain the pending listener so Cancel also works during startup.
+            listener = l
+            let ready = try await InstallServer.waitUntilReady(l)
+            guard listener === l else { return }
+            guard ready else {
+                stop()
                 self.error = "The local reader could not take port \(UDIDReader.preferredPort). "
                     + "Another app may be using it."
                 return
             }
-            listener = l
             port = l.port?.rawValue ?? UDIDReader.preferredPort
             #if canImport(UIKit)
             if let url = URL(string: "http://127.0.0.1:\(port)/profile") {

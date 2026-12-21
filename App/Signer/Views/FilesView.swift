@@ -23,10 +23,23 @@ struct FilesView: View {
     @State private var selecting = false
     @State private var picked: Set<String> = []
     @State private var confirmingDelete = false
+    @State private var sort = Sort.name
+    @State private var loading = true
+    @State private var reading: String?
+    @State private var reloadID = UUID()
+
+    enum Sort: String, CaseIterable {
+        case name = "Name", date = "Date Modified", size = "Size"
+    }
 
     var shown: [FileEntry] {
-        guard !search.isEmpty else { return entries }
-        return entries.filter { $0.name.localizedCaseInsensitiveContains(search) }
+        let result = search.isEmpty ? entries : entries.filter { $0.name.localizedStandardContains(search) }
+        guard sort != .name else { return result }
+        return result.sorted { a, b in
+            if a.isDirectory != b.isDirectory { return a.isDirectory }
+            if sort == .date { return (a.modified ?? .distantPast) > (b.modified ?? .distantPast) }
+            return a.bytes > b.bytes
+        }
     }
 
     /// The files that are picked right now, in the order they appear.
@@ -40,146 +53,176 @@ struct FilesView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if entries.isEmpty {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("Nothing here yet").font(.headline)
-                            Text("Put files in with the + button, or from the iPhone Files app: "
-                                 + "On My iPhone → Signer. Certificates, profiles and apps all live here.")
-                                .font(.callout).foregroundStyle(.secondary)
+            browser(shown)
+                .signerList()
+                .searchable(text: $search, prompt: "Search this folder")
+                .navigationTitle(directory == Paths.files ? "Files" : directory.lastPathComponent)
+                .toolbar { toolbar }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    VStack(spacing: 0) {
+                        if let reading {
+                            HStack(spacing: 12) {
+                                ProgressView()
+                                Text("Reading \(reading)…").font(.subheadline).lineLimit(2)
+                            }.actionDock()
                         }
-                        .padding(.vertical, 4)
-                    }
-                }
-                ForEach(shown) { entry in
-                    Button {
+                        Notice(text: $banner, isError: bannerIsError)
                         if selecting {
-                            toggle(entry)
-                        } else if entry.isDirectory {
-                            directory = entry.url
-                            reload()
-                        } else {
-                            chosen = entry
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            if selecting { SelectionCheck(isOn: picked.contains(entry.id)) }
-                            FileRow(entry: entry)
+                            SelectionBar(count: chosenFiles.count, unit: "file",
+                                         allOn: !shown.isEmpty && shown.allSatisfy { picked.contains($0.id) },
+                                         selectAll: selectAll, delete: { confirmDelete() })
                         }
                     }
-                    .buttonStyle(.plain)
                 }
-                .onDelete { indexes in
-                    // The swipe stays a one-row, no-questions delete; the bar is where the
-                    // counts and the confirm live.
-                    delete(shown.picked(Set(indexes.map { shown[$0].id })))
+                .alert(deleteTitle, isPresented: $confirmingDelete) {
+                    Button("Delete", role: .destructive) { delete(chosenFiles) }
+                    Button("Cancel", role: .cancel) { if !selecting { picked.removeAll() } }
+                } message: {
+                    Text(deleteMessage)
                 }
-            }
-            .listStyle(.plain)
-            .searchable(text: $search, prompt: "Search")
-            .navigationTitle(directory == Paths.files ? "File List" : directory.lastPathComponent)
-            .toolbar { toolbar }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if selecting {
-                    SelectionBar(count: chosenFiles.count, unit: "file",
-                                 allOn: !shown.isEmpty && shown.allSatisfy { picked.contains($0.id) },
-                                 selectAll: selectAll, delete: { confirmDelete() })
-                }
-            }
-            .alert(deleteTitle, isPresented: $confirmingDelete) {
-                Button("Delete", role: .destructive) { delete(chosenFiles) }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text(deleteMessage)
-            }
-            .refreshable { reload() }
-            .onAppear { reload() }
-            .onReceive(NotificationCenter.default.publisher(for: .filesChanged)) { _ in reload() }
-            .overlay(alignment: .bottom) { toast }
-            // Tapping a file: the same short menu ESign shows.
-            .confirmationDialog(chosen?.name ?? "", isPresented: Binding(
-                get: { chosen != nil }, set: { if !$0 { chosen = nil } }), titleVisibility: .visible) {
-                if let entry = chosen {
-                    switch entry.kind {
-                    case .p12:
-                        Button("Import Certificate Management") {
-                            ImportCoordinator.shared.password = ""
-                            ImportCoordinator.shared.pendingCertificate = entry.url
+                .refreshable { reload() }
+                .onAppear { reload() }
+                .onReceive(NotificationCenter.default.publisher(for: .filesChanged)) { _ in reload() }
+                .onChange(of: search) { _ in picked.removeAll() }
+                // Tapping a file: the same short menu ESign shows.
+                .confirmationDialog(chosen?.name ?? "", isPresented: Binding(
+                    get: { chosen != nil }, set: { if !$0 { chosen = nil } }), titleVisibility: .visible) {
+                    if let entry = chosen {
+                        switch entry.kind {
+                        case .p12:
+                            Button("Import Certificate") {
+                                ImportCoordinator.shared.password = ""
+                                ImportCoordinator.shared.pendingCertificate = entry.url
+                            }
+                        case .profile:
+                            Button("Import Profile") { ImportCoordinator.shared.take([entry.url]) }
+                        case .ipa:
+                            Button("Sign App") { addToLibrary(entry, thenSign: true) }
+                            Button("Add to My Apps") { addToLibrary(entry, thenSign: false) }
+                        case .pairing:
+                            Button("Use as Pairing File") { takePairingFile(entry) }
+                        case .other:
+                            EmptyView()
                         }
-                    case .profile:
-                        Button("Import") { ImportCoordinator.shared.take([entry.url]) }
-                    case .ipa:
-                        Button("Sign this app") { addToLibrary(entry, thenSign: true) }
-                        Button("Add to My apps") { addToLibrary(entry, thenSign: false) }
-                    case .pairing:
-                        Button("Use as the pairing file") { takePairingFile(entry) }
-                    case .other:
-                        EmptyView()
+                        Button("View") { viewing = entry }
+                        Button("View Hex") { hexing = entry }
+                        Button("Delete", role: .destructive) {
+                            askToDelete(entry)
+                        }
+                        Button("Cancel", role: .cancel) {}
                     }
-                    Button("View") { viewing = entry }
-                    Button("HEX Editor") { hexing = entry }
-                    Button("Delete", role: .destructive) {
-                        delete([entry])
-                    }
-                    Button("Cancel", role: .cancel) {}
                 }
-            }
-            .sheet(item: $viewing) { (entry: FileEntry) in
-                FileViewer(entry: entry, hex: false)
-            }
-            .sheet(item: $hexing) { (entry: FileEntry) in
-                FileViewer(entry: entry, hex: true)
+                .sheet(item: $viewing) { (entry: FileEntry) in
+                    FileViewer(entry: entry, hex: false)
+                }
+                .sheet(item: $hexing) { (entry: FileEntry) in
+                    FileViewer(entry: entry, hex: true)
+                }
+        }
+    }
+
+    private func browser(_ files: [FileEntry]) -> some View {
+        List {
+            if entries.isEmpty && loading {
+                ProgressView().frame(maxWidth: .infinity).padding().bareRow()
+            } else if entries.isEmpty && directory == Paths.files {
+                StartPanel(symbol: "folder.fill", title: "Bring files into Signer",
+                           detail: "Import apps, certificates and profiles, or save them to the Signer folder in the Files app.",
+                           actionTitle: "Import Files", actionSymbol: "tray.and.arrow.down.fill", action: importFiles)
+                    .bareRow()
+            } else if entries.isEmpty {
+                EmptyMessage(symbol: "folder", title: "Empty folder",
+                             detail: "Use the back arrow to return to the parent folder.")
+            } else if files.isEmpty {
+                EmptyMessage(symbol: "magnifyingglass", title: "No matching files",
+                             detail: "Try another name or file extension.")
+            } else {
+                Section {
+                    ForEach(files) { entry in
+                        Button {
+                            if selecting { toggle(entry) }
+                            else if entry.isDirectory { open(entry.url) }
+                            else { chosen = entry }
+                        } label: {
+                            HStack(spacing: 10) {
+                                if selecting { SelectionCheck(isOn: picked.contains(entry.id)) }
+                                FileRow(entry: entry, selecting: selecting)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(reading != nil)
+                        .accessibilityAddTraits(selecting && picked.contains(entry.id) ? .isSelected : [])
+                        .swipeActions(allowsFullSwipe: false) {
+                            if !selecting && reading == nil {
+                                Button(role: .destructive) { askToDelete(entry) } label: {
+                                    Label("Delete", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text(files.count == 1 ? "1 item" : "\(files.count) items")
+                        Spacer()
+                        Menu {
+                            Picker("Sort by", selection: $sort) {
+                                ForEach(Sort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }
+                        } label: { Label(sort.rawValue, systemImage: "arrow.up.arrow.down") }
+                        .accessibilityLabel("Sort by \(sort.rawValue)")
+                    }
+                    .font(.subheadline.weight(.medium)).textCase(nil)
+                }
             }
         }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        if directory != Paths.files && !selecting {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button { open(directory.deletingLastPathComponent()) } label: {
+                    Label("Up one folder", systemImage: "chevron.backward")
+                }
+            }
+        }
+        ToolbarItemGroup(placement: .navigationBarTrailing) {
+            if !entries.isEmpty || selecting {
+                Button(selecting ? "Done" : "Select") {
+                    if selecting { stopSelecting() } else { selecting = true }
+                }.disabled(reading != nil)
+            }
+            if !selecting {
+                Button(action: importFiles) {
+                    Label("Import files", systemImage: "plus.circle.fill").font(.title2)
+                }
+            }
+        }
+    }
+
+    private func importFiles() {
+        DocumentPicker.present { urls in
+            guard !urls.isEmpty else { return }
+            // Imports land in Documents, not the subfolder we might be browsing.
+            open(Paths.files)
+            ImportCoordinator.shared.take(urls)
+        }
+    }
+
+    private func open(_ folder: URL) {
+        search = ""
+        directory = folder
+        entries = []
+        reload()
+    }
+
+    private func askToDelete(_ entry: FileEntry) {
+        picked = [entry.id]
+        confirmingDelete = true
     }
 
     // MARK: - choosing several
-
-    /// The top bar. One `ToolbarItemGroup` returned directly: a `@ToolbarContentBuilder`
-    /// property cannot hold bare `Button`s, only `ToolbarContent`.
-    var toolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            if directory != Paths.files && !selecting {
-                Button {
-                    directory = directory.deletingLastPathComponent()
-                    reload()
-                } label: {
-                    Label("Up", systemImage: "arrow.up.left")
-                }
-            }
-            if !entries.isEmpty {
-                Button(selecting ? "Done" : "Select") {
-                    if selecting {
-                        stopSelecting()
-                    } else {
-                        selecting = true
-                    }
-                }
-            }
-            if !selecting {
-                Button {
-                    DocumentPicker.present { urls in
-                        guard !urls.isEmpty else { return }
-                        ImportCoordinator.shared.take(urls)
-                    }
-                } label: { Label("Add", systemImage: "plus") }
-            }
-        }
-    }
-
-    @ViewBuilder
-    var toast: some View {
-        if let banner {
-            Text(banner)
-                .font(.callout)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .foregroundStyle(bannerIsError ? .red : .primary)
-                .padding(.bottom, 12)
-                .transition(.opacity)
-        }
-    }
 
     func toggle(_ entry: FileEntry) {
         if picked.contains(entry.id) { picked.remove(entry.id) } else { picked.insert(entry.id) }
@@ -209,24 +252,10 @@ struct FilesView: View {
     }
 
     var deleteMessage: String {
-        let files = chosenFiles.count - pickedFolders
-        var text: String
-        if files == 1 && pickedFolders == 0 {
-            text = "The file is gone from this phone, and from the Files app, for good."
-        } else if pickedFolders == 0 {
-            text = "These \(files) files are gone from this phone, and from the Files app, for good."
-        } else if files > 0 {
-            text = "\(files) file" + (files == 1 ? "" : "s")
-                + " and \(pickedFolders) folder" + (pickedFolders == 1 ? "" : "s")
-                + " are gone for good, along with everything inside the"
-                + (pickedFolders == 1 ? " folder." : " folders.")
-        } else {
-            text = "The whole folder is gone for good, along with everything inside it."
-        }
-        if chosenFiles.contains(where: { $0.kind == .ipa }) {
-            text += " Apps in My apps that point at these lose their entry too."
-        }
-        return text
+        let message = pickedFolders > 0
+            ? "This permanently deletes the selected items and everything inside the selected folders."
+            : "This permanently deletes the selected files from this device."
+        return message + " Any references to them in My Apps will also be removed."
     }
 
     func confirmDelete() {
@@ -235,7 +264,7 @@ struct FilesView: View {
     }
 
     /// Deletes the rows given, folders and everything inside them included. Anything the
-    /// library points at loses its entry as well, so My apps never ends up listing an app
+    /// library points at loses its entry as well, so My Apps never ends up listing an app
     /// whose file has gone.
     func delete(_ list: [FileEntry]) {
         let fm = FileManager.default
@@ -245,14 +274,17 @@ struct FilesView: View {
                 .allObjects as? [URL] ?? []
             let paths = Set([entry.url] + inside)
             // A library entry can point at a file inside a folder as well as at the folder.
-            store.library.removeAll { paths.contains($0.fileURL.standardizedFileURL) }
-            if (try? fm.removeItem(at: entry.url)) != nil { removed += 1 }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                store.library.removeAll { paths.contains($0.fileURL.standardizedFileURL) }
+                removed += 1
+            }
         }
         if removed > 0 {
             store.save()
             stopSelecting()
             show("Deleted \(removed) item" + (removed == 1 ? "" : "s"))
         }
+        if removed < list.count { show("Some files couldn’t be deleted.", error: true) }
         reload()
     }
 
@@ -263,11 +295,17 @@ struct FilesView: View {
     /// freeze the screen while it is read.
     func reload() {
         let folder = directory
+        let token = UUID()
+        reloadID = token
+        loading = true
         Task { @MainActor in
             let found = await Task.detached(priority: .userInitiated) {
                 FileEntry.list(in: folder)
             }.value
+            guard reloadID == token else { return }
+            loading = false
             entries = found
+            if found.isEmpty { stopSelecting() }
             // A file deleted elsewhere (or by another app through the Files app) should not
             // stay picked and quietly fail later.
             picked.formIntersection(found.map(\.id))
@@ -277,10 +315,6 @@ struct FilesView: View {
     func show(_ text: String, error: Bool = false) {
         banner = text
         bannerIsError = error
-        Task {
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            if banner == text { banner = nil }
-        }
     }
 
     /// Keeps a pairing file for installing the way SideStore does (Settings, Pairing file).
@@ -302,8 +336,10 @@ struct FilesView: View {
 
     func addToLibrary(_ entry: FileEntry, thenSign: Bool) {
         // Reading the app (and its icon catalogue) blocked the list for seconds on a big one.
-        show(thenSign ? "Reading the app…" : "Adding to My apps…")
+        guard reading == nil else { return }
+        reading = entry.name
         Task { @MainActor in
+            defer { reading = nil }
             // `importIPA` touches the store, so it runs here, but the heavy read inside it is
             // what took the time; the work is handed to a background task for that part.
             let result = await Task.detached(priority: .userInitiated) {
@@ -312,8 +348,8 @@ struct FilesView: View {
             switch result {
             case .success(let info):
                 let app = SigningRunner.addToLibrary(entry.url, info: info)
-                show(thenSign ? "Opening it in My apps…" : "Added to My apps")
                 if thenSign { NotificationCenter.default.post(name: .signThisApp, object: app.id) }
+                else { show("Added to My Apps") }
             case .failure(let error):
                 show((error as? SignKitError)?.description ?? error.localizedDescription, error: true)
             }
@@ -354,10 +390,7 @@ struct FileEntry: Identifiable, Hashable {
         if isDirectory { return "\(childCount) Item" + (childCount == 1 ? "" : "s") }
         let size = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         guard let modified else { return size }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "HH:mm:ss"
-        return "\(size)   \(f.string(from: modified))"
+        return "\(size) · \(modified.formatted(date: .abbreviated, time: .shortened))"
     }
 
     static func list(in directory: URL) -> [FileEntry] {
@@ -388,20 +421,35 @@ struct FileEntry: Identifiable, Hashable {
 struct FileRow: View {
     let entry: FileEntry
 
+    let selecting: Bool
+
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.title2)
-                .foregroundStyle(entry.isDirectory ? Color.accentColor : Color.secondary)
-                .frame(width: 30)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.name).font(.body)
+            SymbolTile(symbol: icon, color: color, size: 44)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.name).font(.body.weight(.medium)).lineLimit(2).truncationMode(.middle)
                 Text(entry.detail).font(.caption).foregroundStyle(.secondary)
             }
-            Spacer()
-            Image(systemName: "info.circle").foregroundStyle(.tint)
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+            if !selecting {
+                Image(systemName: entry.isDirectory ? "chevron.right" : "ellipsis.circle")
+                    .foregroundStyle(.secondary).accessibilityHidden(true)
+            }
         }
+        .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+
+    var color: Color {
+        if entry.isDirectory { return Ink.accent }
+        switch entry.kind {
+        case .p12: return Ink.warning
+        case .profile: return Ink.good
+        case .ipa: return .purple
+        case .pairing: return .teal
+        case .other: return .secondary
+        }
     }
 
     var icon: String {
@@ -409,8 +457,8 @@ struct FileRow: View {
         switch entry.kind {
         case .p12: return "key.fill"
         case .profile: return "doc.badge.gearshape"
-        case .ipa: return "app.gift"
-        case .pairing: return "iphone.and.arrow.forward"
+        case .ipa: return "square.grid.2x2.fill"
+        case .pairing: return "iphone"
         case .other: return "doc"
         }
     }

@@ -12,163 +12,181 @@ struct InstallView: View {
 
     let app: LibraryApp
 
+    @State private var preparation: Task<Void, Never>?
+    private var preparing: Bool { preparation != nil }
+
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    HStack(spacing: 12) {
-                        AppIcon(url: app.iconURL)
-                        VStack(alignment: .leading) {
-                            Text(app.name).font(.body.weight(.medium))
-                            Text(app.bundleID).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 16) {
+                        AppIcon(url: app.iconURL, size: 68)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(app.name).font(.title3.bold())
+                            Text(app.bundleID).font(.subheadline).foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Text([app.version, app.sizeText].filter { !$0.isEmpty }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
+                    .padding(.vertical, 10)
                 }
-
-                Section("What happens") {
-                    Text(explanation).font(.callout)
+                status
+                Section("Install Method") {
+                    ToolLabel(symbol: useLocalHTTPS ? "lock.shield.fill" : "network",
+                              title: useLocalHTTPS ? "Local HTTPS" : "HTTPS Helper",
+                              detail: explanation)
                 }
-
-                Section {
-                    Button {
-                        Task { await start() }
-                    } label: {
-                        Text(buttonTitle).frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy)
-                }
-
-                if case .downloading(let f) = server.stage {
-                    Section { ProgressView(value: f) }
-                }
-
-                // A way out while iOS is copying. Closing the sheet used to be the only stop,
-                // and on a big app the download keeps the phone busy for minutes.
-                if busy {
-                    Section {
-                        Button(role: .destructive) {
-                            server.stop()
-                            store.installCancelled()
-                        } label: {
-                            Label("Stop installing", systemImage: "stop.circle")
-                                .frame(maxWidth: .infinity)
-                        }
-                    }
-                }
-
+                if DeviceInstaller.hasPairingFile { pairing }
                 if !server.log.isEmpty {
-                    Section("Progress") {
-                        ForEach(server.log.reversed(), id: \.self) { line in
-                            Text(line).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                if case .failed(let message) = server.stage {
                     Section {
-                        Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
-                        Text(hint).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-
-                if case .handedOff = server.stage {
-                    Section {
-                        Label("Handed to iOS", systemImage: "checkmark.circle").foregroundStyle(.green)
-                        Text("Look at your home screen: the app should be installing. If it says \"Waiting…\", "
-                             + "close Signer fully (swipe it away) and the install will carry on.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                    .onAppear { store.installFinished(app) }
-                }
-
-                // SideStore's route, when a pairing file has been imported.
-                if DeviceInstaller.hasPairingFile {
-                    Section("Or the way SideStore does it") {
-                        Button {
-                            Task { await device.install(ipa: app.fileURL, bundleID: app.bundleID) }
-                        } label: {
-                            Text(device.busy ? "Working…" : "Install with the pairing file")
-                                .frame(maxWidth: .infinity)
+                        DisclosureGroup("Activity Log") {
+                            ForEach(server.log.indices.reversed(), id: \.self) { index in
+                                Text(server.log[index]).font(.footnote.monospaced()).textSelection(.enabled)
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .disabled(device.busy || busy)
-                        if device.busy || device.fraction > 0 {
-                            ProgressView(value: device.fraction)
-                        }
-                        if !device.step.isEmpty {
-                            Text(device.step).font(.caption).foregroundStyle(.secondary)
-                        }
-                        if device.done {
-                            Label("iOS has it", systemImage: "checkmark.circle")
-                                .font(.caption).foregroundStyle(.green)
-                        }
-                        if let problem = device.problem {
-                            Label(problem, systemImage: "exclamationmark.triangle")
-                                .font(.caption).foregroundStyle(.orange)
-                        }
-                        Text("Talks to the service inside iOS that the Finder talks to, instead "
-                             + "of serving a details file. Needs the address in Settings to be "
-                             + "reachable - on a phone that means a tunnel app running.")
-                            .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
             }
-            .navigationTitle("Install")
+            .signerList()
+            .navigationTitle("Install App")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                Button("Done") { server.stop(); dismiss() }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
             }
-            .onDisappear { server.stop() }
+            .safeAreaInset(edge: .bottom, spacing: 0) { action.actionDock() }
+            .onChange(of: server.stage) { stage in
+                if case .handedOff = stage { store.installFinished(app) }
+            }
+            .onChange(of: device.done) { done in
+                if done { store.installFinished(app) }
+            }
+            .onDisappear { stop() }
         }
     }
 
-    var busy: Bool {
+    @ViewBuilder
+    private var status: some View {
+        switch server.stage {
+        case .failed(let message):
+            Section {
+                ToolLabel(symbol: "exclamationmark.triangle.fill", title: "Couldn’t install", detail: message,
+                          color: Ink.danger)
+                Text("Check Settings → Installing and make sure your network allows local connections.")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+        case .handedOff:
+            Section {
+                ToolLabel(symbol: "checkmark.circle.fill", title: "Sent to iOS",
+                          detail: "Check your Home Screen for progress. If the icon stays on Waiting, close Signer and check again.",
+                          color: Ink.good)
+            }
+        default: EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private var action: some View {
+        if preparing || busy {
+            HStack(spacing: 16) {
+                if case .downloading(let fraction) = server.stage {
+                    ProgressView(value: fraction) {
+                        Text("Copying to iOS").font(.headline)
+                    } currentValueLabel: {
+                        Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                    }
+                } else {
+                    ProgressView()
+                    Text(server.stage == .askedIOS ? "Waiting for iOS…" : "Preparing…")
+                        .font(.headline)
+                    Spacer(minLength: 0)
+                }
+                Button(role: .destructive, action: stop) {
+                    Image(systemName: "stop.circle.fill").font(.title).frame(width: 44, height: 44)
+                }.accessibilityLabel("Stop installing")
+            }
+        } else {
+            Button {
+                preparation = Task {
+                    await start()
+                    if !Task.isCancelled { preparation = nil }
+                }
+            } label: {
+                Label(buttonTitle, systemImage: "arrow.down.app")
+            }
+            .buttonStyle(PrimaryActionStyle())
+            .disabled(device.busy)
+        }
+    }
+
+    private var pairing: some View {
+        Section {
+            Button {
+                Task { await device.install(ipa: app.fileURL, bundleID: app.bundleID) }
+            } label: {
+                Label(device.busy ? "Installing…" : "Use Pairing File", systemImage: "iphone")
+            }
+            .disabled(device.busy || busy || preparing)
+            if device.busy || device.fraction > 0 { ProgressView(value: device.fraction) }
+            if !device.step.isEmpty { Text(device.step).font(.footnote).foregroundStyle(.secondary) }
+            if device.done {
+                Label("Sent to iOS", systemImage: "checkmark.circle.fill").foregroundStyle(Ink.good)
+            }
+            if let problem = device.problem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.subheadline).foregroundStyle(Ink.warning)
+            }
+        } header: { Text("Alternative") } footer: {
+            Text("Connects directly to the iOS install service. Start your tunnel app and check the address in Settings → Device.")
+        }
+    }
+
+    private var busy: Bool {
         switch server.stage {
         case .idle, .failed, .handedOff: return false
         default: return true
         }
     }
 
-    var buttonTitle: String {
+    private var buttonTitle: String {
         switch server.stage {
-        case .idle: return "Install now"
-        case .serving: return "Starting…"
-        case .askedIOS: return "Waiting for iOS…"
-        case .downloading(let f): return "iOS is copying the app… \(Int(f * 100))%"
-        case .handedOff: return "Install again"
-        case .failed: return "Try again"
+        case .handedOff: return "Install Again"
+        case .failed: return "Try Again"
+        default: return "Install App"
         }
     }
 
-    var explanation: String {
+    private var explanation: String {
         if useLocalHTTPS {
-            return "Signer serves the app from your phone and asks iOS to install it. "
-                + "Nothing is uploaded anywhere."
+            return "The app and its installation details are served from this device. Nothing is uploaded."
         }
         if helperURL.isEmpty {
-            return "No install method is set yet. Open Settings → Installing and either put back the "
-                + "helper address or turn on doing everything on this phone."
+            return "No helper configured. Add an address or enable local HTTPS in Settings → Installing."
         }
-        return "The app is served from your phone and installed straight from here. Only a tiny "
-            + "details file (the app's name, ID and where to fetch it) goes through the helper "
-            + "address, because iOS insists that one file arrives over a secure link. The app "
-            + "itself never leaves your phone."
+        let host = URL(string: helperURL)?.host ?? "The helper"
+        return "\(host) receives the app name, bundle ID and a link back to this device. The IPA stays on this device."
     }
 
-    var hint: String {
-        "If this keeps failing: check Settings for the install method, make sure you are not on a "
-            + "network that blocks local addresses, and try again."
+    private func stop() {
+        preparation?.cancel()
+        preparation = nil
+        server.stop()
+        if busy {
+            server.stage = .idle
+            store.installCancelled()
+        }
     }
 
     func start() async {
+        guard !Task.isCancelled else { return }
         let route: InstallServer.Route
         if useLocalHTTPS {
             // The on-phone route was switched on, so it is not silently swapped for the helper
             // while the screen still says nothing is uploaded.
             guard let p12 = localWebCertificate() else {
-                server.stage = .failed("Doing everything on this phone needs a web certificate, and "
-                                       + "there is not one in Settings → Installing yet. Add the .p12 "
-                                       + "there, or turn the switch off to use the helper address.")
+                server.stage = .failed("Local HTTPS requires a web certificate. Add a .p12 in Settings → Installing or turn off local HTTPS.")
                 return
             }
             route = .localHTTPS(p12: p12.data, password: p12.password, host: p12.host)
@@ -187,10 +205,10 @@ struct InstallView: View {
                 (try? IPAInfo.read(url))?.iconPNG
             }.value
         }
+        guard !Task.isCancelled else { return }
         await server.start(ipa: app.fileURL, bundleID: app.bundleID,
                            version: app.version.isEmpty ? "1.0" : app.version,
                            title: app.name, iconPNG: iconPNG, route: route)
-        if case .handedOff = server.stage { store.installFinished(app) }
     }
 
     /// The web certificate used when everything is done on the phone.

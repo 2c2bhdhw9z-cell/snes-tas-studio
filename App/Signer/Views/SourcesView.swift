@@ -2,410 +2,443 @@ import SwiftUI
 import UIKit
 import SignKit
 
-/// Sources: lists of apps you can add by address, browse and download.
 struct SourcesView: View {
-    @EnvironmentObject var store: Store
-    // Shared, so My apps knows what the sources offer and can say an update is waiting.
+    @EnvironmentObject private var store: Store
     @ObservedObject private var loader = SourceLoader.shared
+    @ObservedObject private var updates = Updates.shared
     @State private var adding = false
-    @State private var message: String?
-    @State private var banner: String?
-    // Choosing several sources at once. Sources have stable IDs of their own.
     @State private var selecting = false
     @State private var picked: Set<UUID> = []
     @State private var confirmingDelete = false
+    @State private var banner: String?
+    @State private var downloadError: String?
+    @State private var downloadedID: UUID?
+
+    private var allPicked: Bool {
+        !store.sources.isEmpty && store.sources.allSatisfy { picked.contains($0.id) }
+    }
 
     var body: some View {
         NavigationStack {
             List {
                 if store.sources.isEmpty {
+                    StartPanel(symbol: "square.stack.3d.up.fill", title: "Browse apps from a source",
+                               detail: "Add a trusted address or share code. You can preview apps and download them to My Apps before signing.",
+                               actionTitle: "Add Source", actionSymbol: "plus", action: { adding = true })
+                        .bareRow()
+                } else {
                     Section {
-                        Text("A source is an address that holds a list of apps. Paste one in and its "
-                             + "apps show up here, ready to download and sign.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }
-                }
-                ForEach(store.sources) { source in
-                    Section {
-                        // While choosing, the source is a check box. A NavigationLink would
-                        // open the source's apps on any tap, so it becomes a plain row.
-                        if selecting {
-                            Button {
-                                toggle(source)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    SelectionCheck(isOn: picked.contains(source.id))
-                                    sourceLabel(source)
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        } else {
-                            NavigationLink {
-                                SourceAppsView(source: source, loader: loader)
-                            } label: {
-                                sourceLabel(source)
-                            }
-                            // Deleting used to rely on `.onDelete` across a ForEach of
-                            // Sections, which iOS usually does not offer a swipe for, so a
-                            // source could not be removed at all. A long-press always works.
-                            .contextMenu {
-                                Button(role: .destructive) {
-                                    remove(source)
-                                } label: {
-                                    Label("Remove this source", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-                .onDelete { idx in
-                    idx.map { store.sources[$0] }.forEach { source in
-                        store.sources.removeAll { $0.id == source.id }
-                    }
-                    store.save()
-                }
-
-                if let progress = loader.downloadProgress {
-                    Section("Downloading \(loader.downloadName ?? "")") {
-                        ProgressView(value: progress)
+                        ForEach(store.sources) { source in sourceRow(source) }
+                    } footer: {
+                        Text("Pull down to refresh all sources.")
                     }
                 }
             }
+            .signerList()
             .navigationTitle("Sources")
+            .navigationDestination(for: Source.self) { source in
+                SourceAppsView(source: source, loader: loader, get: get)
+            }
             .refreshable { await loader.refreshAll(store.sources) }
+            .task { await loader.refreshAll(store.sources) }
             .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !store.sources.isEmpty {
+                if !store.sources.isEmpty {
+                    ToolbarItem(placement: .navigationBarLeading) {
                         Button(selecting ? "Done" : "Select") {
-                            if selecting { stopSelecting() } else { selecting = true }
+                            picked.removeAll()
+                            selecting.toggle()
                         }
                     }
-                    if !selecting && !store.sources.isEmpty {
-                        Menu {
-                            ForEach(ShareCode.Format.allCases, id: \.self) { format in
-                                Button(format.label) { copyCode(as: format) }
+                }
+                if !selecting {
+                    ToolbarItemGroup(placement: .navigationBarTrailing) {
+                        if !store.sources.isEmpty {
+                            Menu {
+                                ForEach(ShareCode.Format.allCases, id: \.self) { format in
+                                    Button(format.displayName) {
+                                        UIPasteboard.general.string = ShareCode.encode(store.sources.map(\.url), as: format)
+                                        banner = "Copied \(sourceCount(store.sources.count)) · \(format.displayName)"
+                                    }
+                                }
+                            } label: {
+                                Label("Copy All Sources", systemImage: "square.and.arrow.up")
                             }
-                        } label: {
-                            Label("Share my sources", systemImage: "square.and.arrow.up")
                         }
-                    }
-                    if !selecting {
-                        Button { adding = true } label: { Label("Add", systemImage: "plus") }
+                        Button { adding = true } label: { Label("Add Source", systemImage: "plus.circle.fill").font(.title2) }
                     }
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if selecting {
-                    SelectionBar(count: store.sources.picked(picked).count, unit: "source",
-                                 allOn: !store.sources.isEmpty && store.sources.allSatisfy { picked.contains($0.id) },
-                                 selectAll: selectAll, delete: { confirmingDelete = true })
+                    SelectionBar(count: store.sources.picked(picked).count, unit: "source", allOn: allPicked,
+                                 selectAll: { picked = allPicked ? [] : Set(store.sources.map(\.id)) },
+                                 delete: { confirmingDelete = true })
                 }
             }
-            .alert("Delete \(store.sources.picked(picked).count) source"
-                   + (store.sources.picked(picked).count == 1 ? "" : "s") + "?",
-                   isPresented: $confirmingDelete) {
-                Button("Delete", role: .destructive) { deletePicked() }
+            .alert("Delete \(sourceCount(store.sources.picked(picked).count))?", isPresented: $confirmingDelete) {
+                Button("Delete", role: .destructive) { remove(picked) }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Apps already downloaded from it stay in My apps. Nothing installed is "
-                     + "touched. You can add the address again whenever you like.")
+                Text("Downloads stay in My Apps and Files. You can add the addresses again later.")
             }
-            .task { await loader.refreshAll(store.sources) }
-            .sheet(isPresented: $adding) {
-                AddSourcesView { urls in
-                    add(urls)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if let banner {
-                    Text(banner)
-                        .font(.callout)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.bottom, 12)
-                        .task {
-                            try? await Task.sleep(nanoseconds: 2_500_000_000)
-                            self.banner = nil
-                        }
-                }
-            }
-            .alert("That did not work", isPresented: .constant(message != nil)) {
-                Button("OK") { message = nil }
-            } message: { Text(message ?? "") }
+            .sheet(isPresented: $adding) { AddSourcesView(add: add) }
         }
+        // Keep transfers and their results visible when moving between a feed and app details.
+        .safeAreaInset(edge: .bottom, spacing: 0) { feedback }
     }
 
-    /// One source's name and what is known about it. Shared by the link and the check-box row
-    /// so the two always show the same thing.
-    @ViewBuilder
-    func sourceLabel(_ source: Source) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(loader.feeds[source.id]?.name ?? source.name)
-                    .font(.body.weight(.medium))
-                if loader.loading.contains(source.id) {
-                    Text("Loading…").font(.caption).foregroundStyle(.secondary)
-                } else if let failure = loader.failures[source.id] {
-                    Text(failure).font(.caption).foregroundStyle(.red)
-                } else if let feed = loader.feeds[source.id] {
-                    Text("\(feed.apps.count) apps").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    Text(source.url.host ?? "").font(.caption).foregroundStyle(.secondary)
-                }
+    @ViewBuilder private func sourceRow(_ source: Source) -> some View {
+        if selecting {
+            let checked = picked.contains(source.id)
+            Button {
+                if checked { picked.remove(source.id) } else { picked.insert(source.id) }
+            } label: {
+                HStack {
+                    SelectionCheck(isOn: checked)
+                    sourceLabel(source)
+                }.contentShape(Rectangle())
             }
-            Spacer()
-        }
-    }
-
-    // MARK: - choosing several
-
-    func toggle(_ source: Source) {
-        if picked.contains(source.id) { picked.remove(source.id) } else { picked.insert(source.id) }
-    }
-
-    func stopSelecting() {
-        selecting = false
-        picked = []
-    }
-
-    func selectAll() {
-        if !store.sources.isEmpty, store.sources.allSatisfy({ picked.contains($0.id) }) {
-            picked = []
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(checked ? .isSelected : [])
         } else {
-            picked = Set(store.sources.map(\.id))
+            NavigationLink(value: source) { sourceLabel(source) }
+                .swipeActions(allowsFullSwipe: false) { removeButton(source) }
+                .contextMenu { removeButton(source) }
         }
     }
 
-    func deletePicked() {
-        let doomed = store.sources.picked(picked)
-        store.sources.removeAll { source in doomed.contains { $0.id == source.id } }
+    private func sourceLabel(_ source: Source) -> some View {
+        let feed = loader.feeds[source.id]
+        let host = source.url.host ?? source.name
+        return HStack(spacing: 12) {
+            RemoteIcon(url: feed?.iconURL ?? source.iconURL, fallback: "square.stack.3d.up.fill")
+            VStack(alignment: .leading, spacing: 4) {
+                Text(feed?.name ?? source.name).font(.headline).foregroundStyle(.primary)
+                if loader.loading.contains(source.id) {
+                    HStack { ProgressView().controlSize(.small); Text("Refreshing…") }
+                } else if let failure = loader.failures[source.id] {
+                    Label(failure, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Ink.danger).lineLimit(2)
+                } else if let feed {
+                    Text("\(feed.apps.count) \(feed.apps.count == 1 ? "app" : "apps") · \(host)")
+                } else {
+                    Text(source.url.absoluteString).lineLimit(2)
+                }
+            }
+            .font(.subheadline).foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 5)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func removeButton(_ source: Source) -> some View {
+        Button(role: .destructive) { remove([source.id]) } label: {
+            Label("Remove Source", systemImage: "trash")
+        }
+    }
+
+    private func remove(_ ids: Set<UUID>) {
+        let count = store.sources.picked(ids).count
+        store.sources.removeAll { ids.contains($0.id) }
         store.save()
-        stopSelecting()
-        if !doomed.isEmpty {
-            banner = "Removed \(doomed.count) source" + (doomed.count == 1 ? "" : "s")
-        }
+        picked.removeAll()
+        selecting = false
+        banner = "Removed \(sourceCount(count))"
     }
 
-    /// The one-source delete behind the long-press menu.
-    func remove(_ source: Source) {
-        store.sources.removeAll { $0.id == source.id }
-        store.save()
-        banner = "Removed \(source.name)"
-    }
-
-    /// Adds every address found, skipping the ones already here, then reads them.
-    func add(_ urls: [URL]) {
-        var added: [Source] = []
-        for url in urls {
-            guard !store.sources.contains(where: { $0.url.absoluteString == url.absoluteString }) else { continue }
-            let source = Source(id: UUID(), url: url, name: url.host ?? url.absoluteString)
-            store.sources.append(source)
-            added.append(source)
+    private func add(_ urls: [URL]) {
+        var known = Set(store.sources.map { $0.url.absoluteString })
+        let added = urls.filter { known.insert($0.absoluteString).inserted }.map {
+            Source(id: UUID(), url: $0, name: $0.host ?? $0.absoluteString)
         }
+        guard !added.isEmpty else { banner = "Already added"; return }
+        store.sources.append(contentsOf: added)
         store.save()
         let skipped = urls.count - added.count
-        if added.isEmpty {
-            banner = skipped > 0 ? "Already added" : "Nothing to add"
-        } else {
-            banner = "Added \(added.count)" + (skipped > 0 ? ", \(skipped) already here" : "")
-        }
-        Task {
-            for source in added { await loader.refresh(source) }
+        banner = "Added \(sourceCount(added.count))" + (skipped > 0 ? " · \(skipped) already added" : "")
+        Task { await loader.refreshAll(added) }
+    }
+
+    private func get(_ app: SourceApp) {
+        Task { @MainActor in
+            guard app.downloadURL != nil, loader.downloadProgress == nil, !updates.isBusy else { return }
+            downloadedID = nil
+            downloadError = nil
+            do {
+                let added = try await loader.download(app)
+                downloadedID = added.id
+            } catch {
+                downloadError = (error as? SignKitError)?.description ?? error.localizedDescription
+            }
         }
     }
 
-    /// Puts a code for every source on the clipboard, in whichever signer's shape was chosen.
-    func copyCode(as format: ShareCode.Format) {
-        let code = ShareCode.encode(store.sources.map(\.url), as: format)
-        UIPasteboard.general.string = code
-        banner = "\(format.label) copied — \(store.sources.count) source"
-            + (store.sources.count == 1 ? "" : "s")
+    @ViewBuilder private var feedback: some View {
+        VStack(spacing: 0) {
+            if let name = loader.downloadName {
+                HStack { ProgressView(); Text("Downloading \(name)…").font(.subheadline) }.actionDock()
+            } else if updates.runner.isRunning, let stage = updates.stage {
+                ProgressView(value: updates.runner.fraction) { Text(stage) }.font(.subheadline).actionDock()
+            } else if let stage = updates.stage {
+                HStack { ProgressView(); Text(stage).font(.subheadline) }.actionDock()
+            } else if let app = store.library.first(where: { $0.id == downloadedID }), !selecting {
+                HStack {
+                    Text("Added \(app.name) to My Apps").font(.subheadline)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Sign") {
+                        downloadedID = nil
+                        NotificationCenter.default.post(name: .signThisApp, object: app.id)
+                    }
+                    .buttonStyle(RowActionStyle())
+                    .accessibilityLabel("Sign \(app.name)")
+                    Button { downloadedID = nil } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Dismiss download")
+                }.actionDock()
+            }
+            Notice(text: $updates.error, isError: true)
+            Notice(text: $downloadError, isError: true)
+            Notice(text: $banner)
+        }
     }
 }
 
-/// Adding sources: one address, a list of them, or a share code from another signer.
-///
-/// ESign hands out its list as `source[…]`, which people call an encrypted repo; KravaSign,
-/// MapleSign and FlareStore each have their own. All of them are read here (SignKit's
-/// `ShareCode`), and the screen says which one it recognised before anything is added.
-struct AddSourcesView: View {
-    @Environment(\.dismiss) var dismiss
+private func sourceCount(_ count: Int) -> String {
+    "\(count) source" + (count == 1 ? "" : "s")
+}
+
+private extension ShareCode.Format {
+    var displayName: String {
+        switch self {
+        case .base64: return "Base64 List"
+        case .plain: return "Plain Text"
+        default: return label
+        }
+    }
+}
+
+private struct AddSourcesView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: Store
     let add: ([URL]) -> Void
     @State private var text = ""
 
-    var found: ShareCode.Decoded? { ShareCode.decode(text) }
-
     var body: some View {
+        let found = ShareCode.decode(text)
+        let known = Set(store.sources.map { $0.url.absoluteString })
+        let newCount = found?.urls.filter { !known.contains($0.absoluteString) }.count ?? 0
         NavigationStack {
-            Form {
+            List {
                 Section {
                     TextEditor(text: $text)
-                        .frame(minHeight: 120)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+                        .frame(minHeight: 108)
                         .font(.footnote.monospaced())
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .accessibilityLabel("Source addresses or share code")
+                    HStack {
+                        PasteButton(payloadType: String.self) { text = $0.joined(separator: "\n") }
+                        Spacer()
+                        if !text.isEmpty { Button("Clear") { text = "" }.buttonStyle(.borderless) }
+                    }
                 } header: {
-                    Text("Paste here")
+                    Text("Addresses or share code")
                 } footer: {
-                    Text("An address, a whole list of them, or a code from another signer — "
-                         + "ESign's source[…], KravaSign, MapleSign or FlareStore. It works out "
-                         + "which it is by itself.")
+                    Text("Enter one or more URLs, a Base64 list, or a code from ESign, KravaSign, MapleSign or FlareStore. Only add sources you trust.")
                 }
-
-                Section {
-                    Button {
-                        if let clip = UIPasteboard.general.string { text = clip }
-                    } label: {
-                        Label("Paste from the clipboard", systemImage: "doc.on.clipboard")
-                    }
-                }
-
                 if let found {
-                    Section("Found") {
-                        LabeledContent("Kind", value: found.format.label)
-                        LabeledContent("Sources", value: "\(found.urls.count)")
-                        ForEach(found.urls, id: \.absoluteString) { url in
-                            Text(url.absoluteString)
-                                .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-                        }
-                    }
-                } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Section {
-                        Label("No addresses in that. If it is a code from another signer, paste "
-                              + "all of it, including source[ and the ] at the end.",
-                              systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
-                    }
+                        ForEach(found.urls, id: \.absoluteString) { url in
+                            let exists = known.contains(url.absoluteString)
+                            HStack(spacing: 12) {
+                                SymbolTile(symbol: exists ? "checkmark" : "plus", color: exists ? Ink.good : Ink.accent)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(url.absoluteString).font(.footnote)
+                                    if exists { Text("Already added").font(.caption).foregroundStyle(Ink.good) }
+                                }
+                            }
+                        }
+                    } header: { Text("\(found.format.displayName) · \(newCount) new") }
+                } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Label("No addresses found. Check the URL or paste the entire share code.",
+                          systemImage: "exclamationmark.triangle").foregroundStyle(Ink.warning)
                 }
             }
-            .navigationTitle("Add sources")
+            .signerList()
+            .scrollDismissesKeyboard(.interactively)
+            .navigationTitle("Add Sources")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Add") {
-                        if let found { add(found.urls) }
-                        dismiss()
-                    }
-                    .disabled(found == nil)
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(newCount > 0 ? "Add \(newCount)" : "Add") {
+                        if let found { add(found.urls); dismiss() }
+                    }.disabled(newCount == 0)
                 }
             }
         }
     }
 }
 
-struct SourceAppsView: View {
+private struct SourceAppsView: View {
     let source: Source
     @ObservedObject var loader: SourceLoader
-    @ObservedObject private var updates = Updates.shared
-    @EnvironmentObject var store: Store
+    let get: (SourceApp) -> Void
     @State private var search = ""
-    @State private var message: String?
-    @State private var downloading: String?
-
-    var apps: [SourceApp] {
-        let all = loader.feeds[source.id]?.apps ?? []
-        guard !search.isEmpty else { return all }
-        return all.filter {
-            $0.name.localizedCaseInsensitiveContains(search)
-                || $0.bundleID.localizedCaseInsensitiveContains(search)
-        }
-    }
 
     var body: some View {
+        let feed = loader.feeds[source.id]
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apps = (feed?.apps ?? []).filter { app in
+            query.isEmpty || app.name.localizedCaseInsensitiveContains(query)
+                || app.bundleID.localizedCaseInsensitiveContains(query)
+                || app.developer?.localizedCaseInsensitiveContains(query) == true
+        }
         List {
             if let failure = loader.failures[source.id] {
-                Section { Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
-            }
-            ForEach(apps) { app in
-                HStack(spacing: 12) {
-                    RemoteIcon(url: app.iconURL)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(app.name).font(.body.weight(.medium))
-                        HStack(spacing: 6) {
-                            if !app.version.isEmpty { Text(app.version) }
-                            if let size = app.sizeText { Text("· \(size)") }
-                        }
-                        .font(.caption).foregroundStyle(.secondary)
-                        if let summary = app.summary {
-                            Text(summary).font(.caption2).foregroundStyle(.tertiary).lineLimit(2)
-                        }
-                        if let notes = app.whatsNew, let have = loader.installed(app, in: store.library),
-                           Version.isNewer(app.version, than: have.version) {
-                            Text("New: \(notes)")
-                                .font(.caption2).foregroundStyle(.tint).lineLimit(2)
-                        }
-                    }
-                    Spacer()
-                    if downloading == app.id || updates.isBusy(with: app.bundleID) {
-                        ProgressView()
-                    } else if let have = loader.installed(app, in: store.library) {
-                        if Version.isNewer(app.version, than: have.version) {
-                            // One tap: download, sign with the chosen certificate, install.
-                            Button("Update") {
-                                Task { await updates.run(app, replacing: have) }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(app.downloadURL == nil || updates.isBusy)
-                        } else {
-                            Text("Added").font(.caption).foregroundStyle(.secondary)
-                        }
-                    } else {
-                        Button("Get") { get(app) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(app.downloadURL == nil)
-                    }
-                }
-            }
-            if let stage = updates.stage {
-                Section { Label(stage, systemImage: "arrow.down.circle").font(.caption) }
-            }
-            if let problem = updates.error {
                 Section {
-                    Label(problem, systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.red)
-                    Button("OK") { updates.error = nil }.font(.caption)
+                    Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.danger)
+                    Button("Try Again") { Task { await loader.refresh(source) } }
+                }
+            } else if loader.loading.contains(source.id) && feed == nil {
+                HStack { ProgressView(); Text("Loading apps…") }.bareRow()
+            }
+            if apps.isEmpty, let feed {
+                EmptyMessage(symbol: "magnifyingglass", title: feed.apps.isEmpty ? "No apps yet" : "No matches",
+                             detail: feed.apps.isEmpty ? "Pull down to refresh this source." : "Try another name, developer or bundle ID.")
+                    .bareRow()
+            } else {
+                ForEach(apps) { app in
+                    CatalogEntry(app: app, get: get)
                 }
             }
         }
-        .searchable(text: $search)
-        .navigationTitle(loader.feeds[source.id]?.name ?? source.name)
+        .signerList()
+        .navigationTitle(feed?.name ?? source.name)
+        .searchable(text: $search, prompt: "App, developer or bundle ID")
         .refreshable { await loader.refresh(source) }
         .task { if loader.feeds[source.id] == nil { await loader.refresh(source) } }
-        .alert("That did not work", isPresented: .constant(message != nil)) {
-            Button("OK") { message = nil }
-        } message: { Text(message ?? "") }
+        .navigationDestination(for: SourceApp.self) { app in
+            List {
+                Section { CatalogEntry(app: app, get: get, isDetail: true) }
+                if let notes = app.whatsNew, !notes.isEmpty {
+                    Section("What’s New") { Text(notes) }
+                }
+                if !app.screenshots.isEmpty {
+                    Section("Screenshots") { screenshots(app.screenshots).bareRow() }
+                }
+                if let description = app.fullDescription ?? app.summary, !description.isEmpty {
+                    Section("About") { Text(description) }
+                }
+                Section("Information") {
+                    if let developer = app.developer { LabeledContent("Developer", value: developer) }
+                    if let date = app.versionDate { LabeledContent("Released", value: date.formatted(date: .abbreviated, time: .omitted)) }
+                    LabeledContent("Bundle ID", value: app.bundleID).textSelection(.enabled)
+                    LabeledContent("Source", value: source.url.host ?? source.name)
+                }
+            }
+            .signerList()
+            .navigationTitle("App Details")
+            .navigationBarTitleDisplayMode(.inline)
+        }
     }
 
-    func get(_ app: SourceApp) {
-        downloading = app.id
-        Task {
-            do {
-                _ = try await loader.download(app)
-                message = nil
-            } catch {
-                message = (error as? SignKitError)?.description ?? error.localizedDescription
+    private func screenshots(_ urls: [URL]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 12) {
+                ForEach(urls.indices, id: \.self) { index in
+                    AsyncImage(url: urls[index]) { phase in
+                        if let image = phase.image {
+                            image.resizable().scaledToFit().accessibilityLabel("Screenshot \(index + 1)")
+                        } else if phase.error != nil {
+                            Label("Unavailable", systemImage: "photo").foregroundStyle(.secondary)
+                        } else { ProgressView() }
+                    }
+                    .frame(width: 174, height: 350)
+                    .background(.regularMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
             }
-            downloading = nil
         }
     }
 }
 
-struct RemoteIcon: View {
+/// The catalog and detail screen always offer the same action for a library entry.
+private struct CatalogEntry: View {
+    let app: SourceApp
+    let get: (SourceApp) -> Void
+    var isDetail = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @EnvironmentObject private var store: Store
+    @ObservedObject private var loader = SourceLoader.shared
+    @ObservedObject private var updates = Updates.shared
+
+    var body: some View {
+        let have = loader.installed(app, in: store.library)
+        let newer = have.map { Version.isNewer(app.version, than: $0.version) } ?? false
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout(spacing: 10))
+        layout {
+            if isDetail {
+                label(newer: newer)
+            } else {
+                NavigationLink(value: app) { label(newer: newer) }
+            }
+            if updates.isBusy(with: app.bundleID) || loader.downloadName == app.name {
+                ProgressView().accessibilityLabel("Working on \(app.name)")
+            } else if have != nil && !newer {
+                Text("In My Apps").font(.caption.weight(.medium)).foregroundStyle(Ink.good)
+            } else if app.downloadURL == nil {
+                Text("Unavailable").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button(newer ? "Update" : "Get") {
+                    if let have, newer {
+                        Task { @MainActor in
+                            guard loader.downloadProgress == nil, !updates.isBusy else { return }
+                            await updates.run(app, replacing: have)
+                        }
+                    } else { get(app) }
+                }
+                .buttonStyle(RowActionStyle())
+                .disabled(loader.downloadProgress != nil || updates.isBusy)
+                .accessibilityLabel(newer ? "Update \(app.name)" : "Get \(app.name)")
+                .accessibilityHint(newer ? "Downloads, signs and starts installation." : "Downloads to My Apps without signing.")
+            }
+        }
+        .padding(.vertical, 5)
+    }
+
+    private func label(newer: Bool) -> some View {
+        let metadata = [app.version, app.sizeText ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        return HStack(spacing: 12) {
+            RemoteIcon(url: app.iconURL, size: isDetail ? 68 : 50)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name).font(.headline).foregroundStyle(.primary)
+                if !metadata.isEmpty { Text(metadata).font(.subheadline).foregroundStyle(.secondary) }
+                if !isDetail {
+                    if let summary = app.summary { Text(summary).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+                    if newer, let notes = app.whatsNew {
+                        Text("New: \(notes)").font(.caption).foregroundStyle(Ink.accent).lineLimit(2)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct RemoteIcon: View {
     let url: URL?
+    var fallback = "app.fill"
+    var size: CGFloat = 44
 
     var body: some View {
         AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image): image.resizable()
-            default: Image(systemName: "app.dashed").resizable().foregroundStyle(.secondary)
-            }
+            if let image = phase.image { image.resizable().scaledToFill() }
+            else { SymbolTile(symbol: fallback, size: size) }
         }
-        .frame(width: 44, height: 44)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.23, style: .continuous))
+        .accessibilityHidden(true)
     }
 }
