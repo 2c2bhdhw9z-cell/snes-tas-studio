@@ -32,6 +32,13 @@ jobs:
       - name: Pick Xcode
         run: sudo xcode-select -s /Applications/Xcode_16.4.app || sudo xcode-select -s /Applications/Xcode.app
 
+      - name: Test the local device ID reader
+        run: |
+          xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx13.0" \
+            App/Signer/Install/{LoopbackListener,UDIDRequest,UDIDReader}.swift \
+            tools/check-udid.swift -o "$RUNNER_TEMP/check-udid"
+          "$RUNNER_TEMP/check-udid"
+
       - name: Install XcodeGen
         run: brew install xcodegen
 

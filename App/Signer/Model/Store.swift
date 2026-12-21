@@ -73,9 +73,24 @@ final class Store: ObservableObject {
     }
 
     func save() {
+        try? writeState(sources: sources)
+    }
+
+    private func writeState(sources: [Source]) throws {
         let state = State(certificates: certificates, profiles: profiles, library: library,
                           sources: sources, selectedCertificateID: selectedCertificateID)
-        try? JSONEncoder().encode(state).write(to: stateURL)
+        try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+    }
+
+    func removeSources(_ ids: Set<UUID>) throws -> Int {
+        let remaining = sources.filter { !ids.contains($0.id) }
+        let count = sources.count - remaining.count
+        guard count > 0 else { return 0 }
+        // Only publish the change and discard cached offers once the removal is durable.
+        try writeState(sources: remaining)
+        sources = remaining
+        SourceLoader.shared.evict(ids)
+        return count
     }
 
     var selectedCertificate: StoredCertificate? {

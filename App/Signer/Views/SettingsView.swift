@@ -370,11 +370,15 @@ struct UDIDView: View {
                         Button {
                             Task { await udid.start() }
                         } label: {
-                            Label("Read device ID", systemImage: "iphone")
+                            Label(udid.error == nil ? "Read device ID" : "Try Again", systemImage: "iphone")
                         }
                     }
                 } footer: {
-                    Text("iOS will ask you to install a profile. It sends the device ID back to Signer on this device only. You can remove the profile afterwards.")
+                    if udid.isWaiting {
+                        Text("Allow the download, then open iOS Settings → Profile Downloaded. Review and install “Read this phone’s ID” within two minutes, then return to Signer.")
+                    } else {
+                        Text("The profile sends your device ID and serial number to Signer on this device only. You can remove the profile afterwards.")
+                    }
                 }
             }
             if let error = udid.error {

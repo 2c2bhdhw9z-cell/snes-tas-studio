@@ -34,6 +34,7 @@ struct SourceFeed {
     var iconURL: URL?
     var apps: [SourceApp]
     var newsCount: Int = 0
+    var hasDownloads: Bool { apps.contains { $0.downloadURL != nil } }
 
     /// Reads the shapes real sources come in: the AltStore/SideStore/Feather layout,
     /// a plain `apps` list, and the older flat array.
@@ -97,7 +98,11 @@ struct SourceFeed {
                 .split(separator: "\n").first.map(String.init),
             fullDescription: (dict["localizedDescription"] as? String) ?? (dict["description"] as? String),
             iconURL: ((dict["iconURL"] as? String) ?? (dict["icon"] as? String)).flatMap(URL.init(string:)),
-            downloadURL: download.flatMap(URL.init(string:)),
+            downloadURL: download.flatMap { address in
+                guard let url = URL(string: address), let scheme = url.scheme?.lowercased(),
+                      scheme == "https" || scheme == "http", url.host?.isEmpty == false else { return nil }
+                return url
+            },
             size: size,
             screenshots: screenshots(dict),
             whatsNew: whatsNew
@@ -177,17 +182,45 @@ final class SourceLoader: ObservableObject {
         offers = best
     }
 
+    private var refreshTasks: [UUID: Task<(Data, URLResponse), Error>] = [:]
+
+    func evict(_ ids: Set<UUID>) {
+        for id in ids {
+            refreshTasks.removeValue(forKey: id)?.cancel()
+            feeds[id] = nil
+            failures[id] = nil
+        }
+        loading.subtract(ids)
+        rebuildOffers()
+    }
+
+    private func isSaved(_ source: Source) -> Bool {
+        Store.shared.sources.contains { $0.id == source.id && $0.url == source.url }
+    }
+
     func refresh(_ source: Source) async {
-        // Both the root screen (at launch) and the Sources screen ask; only do it once.
-        guard !loading.contains(source.id) else { return }
+        // A refreshAll snapshot may still have removed sources waiting in line.
+        guard !Task.isCancelled, isSaved(source), !loading.contains(source.id) else { return }
+        var request = URLRequest(url: source.url)
+        request.timeoutInterval = 30
+        request.setValue("Signer", forHTTPHeaderField: "User-Agent")
+        let task = Task { [request] in
+            try Task.checkCancellation()
+            return try await URLSession.shared.data(for: request)
+        }
+        refreshTasks[source.id] = task
         loading.insert(source.id)
-        failures[source.id] = nil
-        defer { loading.remove(source.id) }
+        defer {
+            refreshTasks[source.id] = nil
+            loading.remove(source.id)
+        }
         do {
-            var request = URLRequest(url: source.url)
-            request.timeoutInterval = 30
-            request.setValue("Signer", forHTTPHeaderField: "User-Agent")
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
+            guard !Task.isCancelled, isSaved(source) else { return }
             if let http = response as? HTTPURLResponse, http.statusCode != 200 {
                 throw SignKitError.io("the source answered with code \(http.statusCode)")
             }
@@ -200,15 +233,20 @@ final class SourceLoader: ObservableObject {
                 stamped.sourceURL = source.url
                 return stamped
             }
+            failures[source.id] = nil
             feeds[source.id] = feed
             rebuildOffers()
         } catch {
+            guard isSaved(source), !Task.isCancelled else { return }
             failures[source.id] = (error as? SignKitError)?.description ?? error.localizedDescription
         }
     }
 
     func refreshAll(_ sources: [Source]) async {
-        for source in sources { await refresh(source) }
+        for source in sources {
+            guard !Task.isCancelled else { return }
+            await refresh(source)
+        }
     }
 
     /// Downloads one app from a source straight into the library.

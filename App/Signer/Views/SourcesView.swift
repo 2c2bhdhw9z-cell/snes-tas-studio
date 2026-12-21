@@ -9,7 +9,8 @@ struct SourcesView: View {
     @State private var adding = false
     @State private var selecting = false
     @State private var picked: Set<UUID> = []
-    @State private var confirmingDelete = false
+    @State private var pendingRemoval: SourceRemoval?
+    @State private var removalError: String?
     @State private var banner: String?
     @State private var downloadError: String?
     @State private var downloadedID: UUID?
@@ -27,6 +28,14 @@ struct SourcesView: View {
                                actionTitle: "Add Source", actionSymbol: "plus", action: { adding = true })
                         .bareRow()
                 } else {
+                    let failed = store.sources.filter { source in
+                        !loader.loading.contains(source.id) && loader.failures[source.id] != nil
+                    }
+                    if !selecting && failed.count > 1 {
+                        Button("Remove Failed Sources (\(failed.count))", role: .destructive) {
+                            pendingRemoval = SourceRemoval(sources: failed)
+                        }
+                    }
                     Section {
                         ForEach(store.sources) { source in sourceRow(source) }
                     } footer: {
@@ -37,7 +46,7 @@ struct SourcesView: View {
             .signerList()
             .navigationTitle("Sources")
             .navigationDestination(for: Source.self) { source in
-                SourceAppsView(source: source, loader: loader, get: get)
+                SourceAppsView(source: source, loader: loader, get: get, remove: remove)
             }
             .refreshable { await loader.refreshAll(store.sources) }
             .task { await loader.refreshAll(store.sources) }
@@ -72,14 +81,11 @@ struct SourcesView: View {
                 if selecting {
                     SelectionBar(count: store.sources.picked(picked).count, unit: "source", allOn: allPicked,
                                  selectAll: { picked = allPicked ? [] : Set(store.sources.map(\.id)) },
-                                 delete: { confirmingDelete = true })
+                                 delete: { pendingRemoval = SourceRemoval(sources: store.sources.picked(picked)) })
                 }
             }
-            .alert("Delete \(sourceCount(store.sources.picked(picked).count))?", isPresented: $confirmingDelete) {
-                Button("Delete", role: .destructive) { remove(picked) }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("Downloads stay in My Apps and Files. You can add the addresses again later.")
+            .alert(item: $pendingRemoval) { request in
+                request.alert { ids in _ = remove(ids) }
             }
             .sheet(isPresented: $adding) { AddSourcesView(add: add) }
         }
@@ -104,6 +110,12 @@ struct SourcesView: View {
             NavigationLink(value: source) { sourceLabel(source) }
                 .swipeActions(allowsFullSwipe: false) { removeButton(source) }
                 .contextMenu { removeButton(source) }
+            if loader.failures[source.id] != nil || loader.feeds[source.id]?.hasDownloads == false {
+                // A separate List row keeps the button out of the navigation link's tap target.
+                removeButton(source)
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Remove Source, \(source.url.absoluteString)")
+            }
         }
     }
 
@@ -120,9 +132,14 @@ struct SourcesView: View {
                     Label(failure, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(Ink.danger).lineLimit(2)
                 } else if let feed {
-                    Text("\(feed.apps.count) \(feed.apps.count == 1 ? "app" : "apps") · \(host)")
-                } else {
-                    Text(source.url.absoluteString).lineLimit(2)
+                    if feed.hasDownloads {
+                        Text("\(feed.apps.count) \(feed.apps.count == 1 ? "app" : "apps") · \(host)")
+                    } else {
+                        Text(feed.apps.isEmpty ? "No apps yet" : "No downloads available")
+                    }
+                }
+                if loader.failures[source.id] != nil || feed?.hasDownloads != true {
+                    Text(source.url.absoluteString).font(.caption).lineLimit(3).truncationMode(.middle)
                 }
             }
             .font(.subheadline).foregroundStyle(.secondary)
@@ -133,18 +150,24 @@ struct SourcesView: View {
     }
 
     private func removeButton(_ source: Source) -> some View {
-        Button(role: .destructive) { remove([source.id]) } label: {
+        Button(role: .destructive) { pendingRemoval = SourceRemoval(sources: [source]) } label: {
             Label("Remove Source", systemImage: "trash")
         }
     }
 
-    private func remove(_ ids: Set<UUID>) {
-        let count = store.sources.picked(ids).count
-        store.sources.removeAll { ids.contains($0.id) }
-        store.save()
-        picked.removeAll()
-        selecting = false
-        banner = "Removed \(sourceCount(count))"
+    private func remove(_ ids: Set<UUID>) -> Bool {
+        removalError = nil
+        do {
+            let count = try store.removeSources(ids)
+            picked.removeAll()
+            selecting = false
+            if count > 0 { banner = "Removed \(sourceCount(count))" }
+            return true
+        } catch {
+            banner = nil
+            removalError = "Couldn’t remove \(sourceCount(ids.count)). \(error.localizedDescription)"
+            return false
+        }
     }
 
     private func add(_ urls: [URL]) {
@@ -199,8 +222,24 @@ struct SourcesView: View {
             }
             Notice(text: $updates.error, isError: true)
             Notice(text: $downloadError, isError: true)
+            Notice(text: $removalError, isError: true)
             Notice(text: $banner)
         }
+    }
+}
+
+/// Keep the exact addresses and IDs the user chose, even if a refresh finishes during confirmation.
+private struct SourceRemoval: Identifiable {
+    let id = UUID()
+    let sources: [Source]
+
+    func alert(confirm: @escaping (Set<UUID>) -> Void) -> Alert {
+        let single = sources.count == 1
+        let address = single ? sources[0].url.absoluteString + "\n\n" : ""
+        return Alert(title: Text(single ? "Remove Source?" : "Remove \(sourceCount(sources.count))?"),
+                     message: Text(address + "Downloads stay in My Apps and Files. You can add the addresses again later."),
+                     primaryButton: .destructive(Text("Remove")) { confirm(Set(sources.map(\.id))) },
+                     secondaryButton: .cancel())
     }
 }
 
@@ -284,6 +323,9 @@ private struct SourceAppsView: View {
     let source: Source
     @ObservedObject var loader: SourceLoader
     let get: (SourceApp) -> Void
+    let remove: (Set<UUID>) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var pendingRemoval: SourceRemoval?
     @State private var search = ""
 
     var body: some View {
@@ -295,13 +337,19 @@ private struct SourceAppsView: View {
                 || app.developer?.localizedCaseInsensitiveContains(query) == true
         }
         List {
-            if let failure = loader.failures[source.id] {
+            if loader.failures[source.id] != nil || feed?.hasDownloads != true {
                 Section {
-                    Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.danger)
-                    Button("Try Again") { Task { await loader.refresh(source) } }
+                    Text(source.url.absoluteString).font(.footnote).foregroundStyle(.secondary)
+                    if loader.loading.contains(source.id) {
+                        HStack { ProgressView(); Text("Loading apps…") }
+                    } else if let failure = loader.failures[source.id] {
+                        Label(failure, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.danger)
+                        Button("Try Again") { Task { await loader.refresh(source) } }
+                    } else if let feed, !feed.apps.isEmpty {
+                        Text("This source has no usable download links.").foregroundStyle(.secondary)
+                    }
+                    removeButton
                 }
-            } else if loader.loading.contains(source.id) && feed == nil {
-                HStack { ProgressView(); Text("Loading apps…") }.bareRow()
             }
             if apps.isEmpty, let feed {
                 EmptyMessage(symbol: "magnifyingglass", title: feed.apps.isEmpty ? "No apps yet" : "No matches",
@@ -315,9 +363,19 @@ private struct SourceAppsView: View {
         }
         .signerList()
         .navigationTitle(feed?.name ?? source.name)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) { removeButton }
+        }
         .searchable(text: $search, prompt: "App, developer or bundle ID")
         .refreshable { await loader.refresh(source) }
-        .task { if loader.feeds[source.id] == nil { await loader.refresh(source) } }
+        .task {
+            if loader.feeds[source.id] == nil && loader.failures[source.id] == nil {
+                await loader.refresh(source)
+            }
+        }
+        .alert(item: $pendingRemoval) { request in
+            request.alert { ids in if remove(ids) { dismiss() } }
+        }
         .navigationDestination(for: SourceApp.self) { app in
             List {
                 Section { CatalogEntry(app: app, get: get, isDetail: true) }
@@ -340,6 +398,12 @@ private struct SourceAppsView: View {
             .signerList()
             .navigationTitle("App Details")
             .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var removeButton: some View {
+        Button(role: .destructive) { pendingRemoval = SourceRemoval(sources: [source]) } label: {
+            Label("Remove Source", systemImage: "trash")
         }
     }
 
