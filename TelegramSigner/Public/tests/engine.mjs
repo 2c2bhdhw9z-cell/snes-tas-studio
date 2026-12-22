@@ -32,12 +32,19 @@ test('distinguishes wrong password, expired identity and unreadable data',async 
   assert.match((await check('',{key:new Blob([new Uint8Array(64)])})).message,/could not read/);
 });
 test('no approval to sign from key match alone and exact 500 MiB worker boundary',async () => {
-  const args = { action:'sign',profile:file(f.profile),ipa:{size:500*1024*1024} };
+  const args = { action:'sign',profiles:[file(f.profile)],ipa:{size:500*1024*1024} };
   const response = await check(f.modern,args);
   assert.equal(response.type,'failed');
   assert.match(response.message,/chain/);
   args.ipa.size++;
   assert.match((await check(f.modern,args)).message,/500 MiB/);
+});
+test('profile count and aggregate byte limit are checked before opening the identity', async () => {
+  for (const profiles of [[],Array(17).fill({size:1}),[{size:1},{size:16*1024**2}],[{size:0}]]) {
+    const result = await check(f.modern,{action:'sign',ipa:{size:1},profiles});
+    assert.equal(result.type,'failed');
+    assert.match(result.message,/1–16 provisioning profiles/);
+  }
 });
 test('browser ZIP rebuild preserves compressed and stored data and rejects invalid paths and duplicates',async () => {
   const {directory,collect,stored,repack,crc} = new Function(source.split('self.onmessage =')[0]+';return {directory,collect,stored,repack,crc}')();

@@ -224,7 +224,57 @@ async function signProgram(kit, entry, progress) {
   return {path:entry.path, mode:0o755, method:8, size, crc:checksum, bytes};
 }
 
-async function signArchive(kit, file, profile, notify) {
+// Preflight before any hashing. Only show bounded bundle IDs, not arbitrary
+// plist text, paths, team IDs, or device lists from the user's files.
+const validID = id => /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*$/.test(id) && id.length <= 255;
+function describeBundle(plan, root) {
+  const type = plan.path === root ? 'app' : plan.path.endsWith('.appex/') ? 'extension' : 'nested app or service';
+  return `${type} “${plan.id}”`;
+}
+
+async function matchProfiles(kit, paths, plans, profiles, review) {
+  // Plans are ordered outermost first. Frameworks never require a profile.
+  const [app, ...nested] = plans.filter(p => !p.path.endsWith('.framework/'));
+  const root = app.path;
+  const missing = [app, ...nested].filter(p => p.profileIndex == null);
+  if (!missing.length) return plans;
+
+  const ids = missing.slice(0, 5).map(p => describeBundle(p, root)).join(', ');
+  const extra = missing.length > 5 ? ` and ${missing.length - 5} more` : '';
+  const grants = profiles.map(p => p.pattern).join(', ');
+  const reason = `No profile covers: ${ids}${extra}. Selected: ${grants}.`;
+  const help = `${reason} Select matching profiles together or use a wildcard that covers every bundle ID.`;
+
+  // Never rename an extension or share the main app's entitlement with it.
+  // Only offer to omit uncovered, direct app extensions, not Watch apps,
+  // services, or extensions containing other provisioned bundles.
+  const omit = missing.filter(p => p !== app);
+  const rename = app.profileIndex == null;
+  const target = profiles[0].pattern;
+  const canRename = profiles.length === 1 && validID(target) && omit.length === nested.length;
+  const canOmit = omit.every(p => /^(PlugIns|Plug-ins|Extensions)\/[^/]+\.appex\/$/.test(p.path.slice(root.length)) &&
+    !nested.some(child => child !== p && child.path.startsWith(p.path)));
+  demand(review && canOmit && (!rename || canRename), help);
+  const changes = [];
+  if (rename) changes.push(`Change the app ID from ${app.id} to ${target}. Installing it may replace an app with that ID or affect access to its data.`);
+  if (omit.length) changes.push(`Leave out ${omit.length === 1 ? 'this extension' : 'these extensions'}: ${omit.map(p => p.id).join(', ')}. Their features will be missing and the app may not work.`);
+  demand(await review(changes) === true, help);
+
+  if (rename) {
+    const info = paths.get(root+'Info.plist');
+    const updated = kit.useProfileID(await collect(info, 4*MiB));
+    const checked = kit.info(updated);
+    demand(checked.id === target && checked.profileIndex === 0 && checked.name === app.name, help);
+    paths.set(info.path, stored(info.path, updated, info.mode));
+    Object.assign(app, checked);
+  }
+  if (!omit.length) return plans;
+  const excluded = path => omit.some(p => path.startsWith(p.path));
+  for (const path of paths.keys()) if (excluded(path)) paths.delete(path);
+  return plans.filter(p => !excluded(p.path));
+}
+
+async function signArchive(kit, file, profiles, notify, review) {
   demand(file.size > 0 && file.size <= ipaLimit * MiB, `Select an IPA up to ${ipaLimit} MiB.`);
   const entries = await directory(file);
   const paths = new Map(entries.map(e=>[e.path,e]));
@@ -240,20 +290,26 @@ async function signArchive(kit, file, profile, notify) {
   }
   demand(roots.size === 1 && bundles.size <= 256, 'Choose an IPA containing one app in Payload.');
   const [root] = roots;
-  const plans = [], programs = new Set();
-  for (const path of [...bundles].sort((a,b)=>b.length-a.length)) {
+  const bundlesByDepth = [];
+  for (const path of [...bundles].sort((a,b)=>a.length-b.length)) {
     const info = paths.get(path+'Info.plist');
     demand(info, 'Missing Info.plist in an app or framework.');
-    const app = !path.endsWith('.framework/');
-    const [name,id] = kit.info(await collect(info,4*MiB),app);
+    const plan = kit.info(await collect(info,4*MiB));
+    const {name, id} = plan;
     demand(!name.includes('/') && name !== '..' && paths.has(path+name), 'Missing bundle executable.');
+    demand(path.endsWith('.framework/') || validID(id), 'Invalid app or extension bundle ID. Check the developer build.');
+    bundlesByDepth.push({path,...plan});
+  }
+  const plans = await matchProfiles(kit, paths, bundlesByDepth, profiles, review);
+  const programs = new Set();
+  for (const {path, name, profileIndex} of plans) {
     programs.add(path+name);
-    plans.push({path,name,id});
     paths.delete(path+'CodeResources');
     paths.delete(path+'_CodeSignature/CodeResources');
-    if (app) {
+    if (!path.endsWith('.framework/')) {
       const key = path+'embedded.mobileprovision';
-      paths.set(key,stored(key,profile));
+      demand(profiles[profileIndex], 'Missing matching profile.');
+      paths.set(key, {...profiles[profileIndex].entry, path:key});
     }
   }
   const loose = [];
@@ -279,7 +335,7 @@ async function signArchive(kit, file, profile, notify) {
     paths.set(e.path,signed);
     await hashEntry(kit,signed,()=>{});
   }
-  for (const {path,name,id} of plans) {
+  for (const {path,name,id} of plans.reverse()) {
     notify(path === root ? 'Sealing the app…' : 'Signing nested code…');
     const list = stored(path+'_CodeSignature/CodeResources',kit.resources(path,name,id));
     paths.set(list.path,list);

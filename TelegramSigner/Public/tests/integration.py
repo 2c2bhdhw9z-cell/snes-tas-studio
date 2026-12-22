@@ -14,15 +14,24 @@ def program(size, kind):
     return header.ljust(size,b'\x00')
 
 
-def ipa(path, large):
+WIDGET = 'PlugIns/Widget.appex/'
+
+
+def ipa(path, large=False, widget=False):
     def app(z,root,name,kind):
         prefix = f'Payload/Test.app/{root}'
+        identifier = 'org.test.Test.Widget' if root == WIDGET else 'org.test.'+name
         z.writestr(prefix+'Info.plist',plistlib.dumps(dict(CFBundleExecutable=name,
-            CFBundleIdentifier='org.test.'+name),fmt=plistlib.FMT_BINARY))
+            CFBundleIdentifier=identifier,CFBundleVersion='17'),
+            fmt=plistlib.FMT_XML if widget and not root else plistlib.FMT_BINARY))
         z.writestr(prefix+name,program(3*1024*1024+13,kind))
     with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
         app(z,'','Test',2)
         app(z,'Frameworks/Example.framework/','Example',6)
+        if widget:
+            app(z,WIDGET,'Widget',2)
+            z.writestr('Payload/Test.app/'+WIDGET+'embedded.mobileprovision',b'old profile')
+            z.writestr('Payload/Test.app/'+WIDGET+'widget.dat',b'widget resource')
         z.writestr('Payload/Test.app/Frameworks/helper.dylib',program(16384,6))
         z.writestr('Payload/Test.app/en.lproj/label.txt',b'SignKit')
     if large:
@@ -35,10 +44,13 @@ def ipa(path, large):
         assert path.stat().st_size == 500*1024*1024
 
 
-def check_result(path, work):
+def check_result(path, work, fixture, main, widget=None, xml=False):
     with zipfile.ZipFile(path) as z:
         assert z.testzip() is None
-        for loc in ['Test','Frameworks/Example.framework/Example','Frameworks/helper.dylib']:
+        assert any(n.startswith('Payload/Test.app/'+WIDGET) for n in z.namelist()) == bool(widget)
+        locations = ['Test','Frameworks/Example.framework/Example','Frameworks/helper.dylib']
+        if widget: locations.append(WIDGET+'Widget')
+        for loc in locations:
             executable='Payload/Test.app/'+loc
             assert z.getinfo(executable).external_attr >> 16 & 0o111 == 0o111
             raw=z.read(executable)
@@ -58,7 +70,26 @@ def check_result(path, work):
                 base=executable.rsplit('/',1)[0]+'/'
                 resources=z.read(base+'_CodeSignature/CodeResources')
                 assert cd[off-96:off-64]==hashlib.sha256(resources).digest()
-                assert cd[off-32:off]==hashlib.sha256(z.read(base+'Info.plist')).digest()
+                metadata=z.read(base+'Info.plist')
+                assert cd[off-32:off]==hashlib.sha256(metadata).digest()
+                info=plistlib.loads(metadata)
+                assert info['CFBundleVersion']=='17'
+                identifier=info['CFBundleIdentifier']
+                start=int.from_bytes(cd[20:24],'big')
+                assert cd[start:].split(b'\0',1)[0].decode()==identifier
+                if loc.startswith('Frameworks/'):
+                    assert identifier=='org.test.Example' and 5 not in blobs
+                    assert base+'embedded.mobileprovision' not in z.namelist()
+                else:
+                    selected=main if loc=='Test' else widget
+                    assert z.read(base+'embedded.mobileprovision')==base64.b64decode(fixture[selected])
+                    entitlements=plistlib.loads(blobs[5][8:])
+                    assert entitlements['application-identifier']=='TESTTEAM01.'+identifier
+                    assert entitlements['get-task-allow'] == (selected!='widget')
+                    if loc=='Test':
+                        assert identifier==('org.example.not-this-app' if main=='other' else 'org.test.Test')
+                        assert metadata.startswith(b'<?xml')==xml
+                    else: assert identifier=='org.test.Test.Widget'
                 for rel, entry in plistlib.loads(resources)['files2'].items():
                     h=hashlib.sha256()
                     with z.open(base+rel) as item:
@@ -83,9 +114,16 @@ def test(large):
         build.KIT=copy
         build.build_engine(work)
         ipa(work/'fixture.ipa',large)
+        ipa(work/'widget.ipa',widget=True)
+        ipa(work/'small.ipa')
         print('Input bytes:',(work/'fixture.ipa').stat().st_size,flush=True)
         subprocess.run(['node',ROOT/'tests/sign-fixture.js',work],input=json.dumps(fixture),text=True,check=True)
-        check_result(work/'output.ipa', work)
+        check_result(work/'output.ipa', work, fixture, 'profile')
+        check_result(work/'exact.ipa', work, fixture, 'app', 'widget', xml=True)
+        check_result(work/'wildcard.ipa', work, fixture, 'scoped', 'scoped', xml=True)
+        check_result(work/'omit.ipa', work, fixture, 'app', xml=True)
+        check_result(work/'rename.ipa', work, fixture, 'other', xml=True)
+        check_result(work/'binary.ipa', work, fixture, 'other')
         print('Swift WASM: identity, profile, app, framework, library, page hashes, resources and CMS passed')
 
 

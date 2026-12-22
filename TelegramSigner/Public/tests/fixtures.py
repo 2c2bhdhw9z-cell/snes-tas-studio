@@ -54,12 +54,14 @@ def profile(bundle_id):
     payload = plistlib.dumps(dict(TeamIdentifier=[team],Platform=['iOS'],CreationDate=(now-dt.timedelta(days=1)).replace(tzinfo=None),
         ExpirationDate=(now+dt.timedelta(days=10)).replace(tzinfo=None),ProvisionedDevices=['offline-test'],
         DeveloperCertificates=[raw(identity[0])],Entitlements={'application-identifier':name,
-        'get-task-allow':True,'com.apple.developer.team-identifier':team}))
+        'get-task-allow':bundle_id != 'org.test.Test.Widget','com.apple.developer.team-identifier':team}))
     return encode(pkcs7.PKCS7SignatureBuilder().set_data(payload).add_signer(*profile_id,hashes.SHA256())
                   .add_certificate(ca[0]).sign(ser.Encoding.DER,[pkcs7.PKCS7Options.Binary]))
 
 
 json.dump(dict(root=encode(raw(root[0])),intermediate=encode(raw(inter[0])),phrase=phrase,
                modern=archive(identity,modern),marked=archive(marked,modern),legacy=archive(identity,legacy),expired=archive(expired,modern),
-               unencrypted=archive(identity,ser.NoEncryption()),profile=profile('*'),other=profile('org.example.not-this-app')),
+               unencrypted=archive(identity,ser.NoEncryption()),profile=profile('*'),other=profile('org.example.not-this-app'),
+               app=profile('org.test.Test'),widget=profile('org.test.Test.Widget'),
+               scoped=profile('org.test.*'),unrelated=profile('org.example.*')),
           sys.stdout)

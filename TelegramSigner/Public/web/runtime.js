@@ -59,8 +59,9 @@ async function loadSignKit(engine) {
         return Number(decodeText.decode(call(1, input, pass.length))) * 1000;
       } finally { input.fill(0); pass.fill(0); bytes.fill(0); }
     },
-    authorize: profile => call(2, profile),
-    info: (data, requiresProfile) => JSON.parse(decodeText.decode(call(3, data, Number(requiresProfile)))),
+    authorize: (profile, index = 0) => decodeText.decode(call(2, profile, index)),
+    info: data => JSON.parse(decodeText.decode(call(3, data))),
+    useProfileID: data => call(10, data),
     hash: chunk => call(4, chunk),
     endFile: path => call(5, text.encode(path)),
     resources: (path, name, id) => call(6, text.encode(JSON.stringify([path, name, id]))),

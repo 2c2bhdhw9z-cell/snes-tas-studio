@@ -46,9 +46,9 @@
             </label>
             <label class="row" id="profileRow">
               <span class="icon mint"><svg aria-hidden="true"><use href="#seal"/></svg></span>
-              <span class="info">Provisioning profile<span class="sub">.mobileprovision</span></span>
+              <span class="info">Provisioning profiles<span class="sub">Select .mobileprovision files together</span></span>
               <svg aria-hidden="true" class="state"><use href="#plus"/></svg>
-              <input type="file" id="profile" aria-label="Choose your provisioning profile" required>
+              <input type="file" id="profile" aria-label="Choose one or more provisioning profiles" multiple required>
             </label>
           </div>
           <label for="passphrase" class="title">P12 password</label>
@@ -63,6 +63,14 @@
         <button type="button" class="quiet wide" id="cancel" hidden>Cancel</button>
       </form>
     </section>
+    <section id="review" hidden aria-labelledby="reviewTitle">
+      <h1 id="reviewTitle" tabindex="-1">Review signing changes</h1>
+      <p>The selected profiles don’t cover every bundle ID. You can sign a changed copy or go back and select matching profiles together.</p>
+      <div class="group" id="changes"></div>
+      <p>Your original IPA won’t change.</p>
+      <button type="button" id="approve" class="action">Sign this changed copy</button>
+      <button type="button" id="back" class="quiet wide">Back to signing files</button>
+    </section>
     <p id="status" role="status" aria-live="polite" tabindex="-1"></p>
     <section id="result" hidden>
       <div class="success"><svg aria-hidden="true"><use href="#tick"/></svg></div>
@@ -73,7 +81,7 @@
     </section>
     <details><summary>Privacy &amp; compatibility</summary>
       <p>Only use a copy you trust. Signing runs locally in this page. No bot messages, analytics, uploads or saved identities. Never send your keys in chat.</p>
-      <p>Use an Apple-issued profile matching your certificate, app and device. This tool doesn’t check online revocation, register devices or install apps. The signed IPA includes your profile and may expose device IDs. Keep it private.</p>
+      <p>Choose Apple-issued profiles for the app and its extensions together (up to 16 files, 16 MiB total). Each must match your certificate and allow your device. This tool doesn’t check online revocation, register devices or install apps. The signed IPA includes your profile and may expose device IDs. Keep it private.</p>
       <p>Powered by Swift SignKit. Choose an arm64 build. Large files can take several minutes; keep this screen open. If this browser cannot save files, open the same trusted page in Safari before selecting anything. Closing the page clears the current job.</p>
       <button type="button" class="quiet" id="licenses">Open-source notices</button><pre id="notices" hidden></pre>
     </details>

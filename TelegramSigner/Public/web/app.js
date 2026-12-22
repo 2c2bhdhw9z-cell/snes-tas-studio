@@ -17,16 +17,19 @@ function updateFiles() {
   let ready = el('agree').checked;
   for (const { id, suffix, max } of fields) {
     const field = el(id);
-    const file = field.files[0];
+    const files = Array.from(field.files);
     const row = field.parentElement;
-    if (file && (!suffix.test(file.name) || !file.size || file.size > max * 1024 ** 2)) {
+    if (files.length > (id === 'profile' ? 16 : 1) || files.some(f => !suffix.test(f.name) || !f.size) ||
+        files.reduce((sum,f) => sum+f.size,0) > max * 1024 ** 2) {
       field.value = '';
-      notify(`Choose a nonempty ${hints.get(id).split(' ·')[0]} file up to ${max} MiB.`, true);
+      notify(id === 'profile' ? 'Choose 1–16 nonempty .mobileprovision files, up to 16 MiB total.'
+        : `Choose a nonempty ${hints.get(id).split(' ·')[0]} file up to ${max} MiB.`, true);
     }
     const picked = field.files[0];
     if (field.required && !picked) ready = false;
     row.classList.toggle('ready', !!picked);
-    row.querySelector('.sub').textContent = picked ? picked.name : hints.get(id);
+    row.querySelector('.sub').textContent = field.files.length > 1 ? `${files.length} profiles selected`
+      : picked ? picked.name : hints.get(id);
     row.querySelector('.state use').setAttribute('href', picked ? '#tick' : '#plus');
   }
   el('runJob').disabled = !!active || !ready;
@@ -38,7 +41,26 @@ function conceal() {
   el('reveal').textContent = 'Show';
 }
 
+function dismissReview() {
+  el('review').hidden = true;
+  el('changes').replaceChildren();
+  el('editor').hidden = false;
+}
+
+function reviewChanges(changes) {
+  notify();
+  el('editor').hidden = true;
+  el('changes').replaceChildren(...changes.map(message => {
+    const p = document.createElement('p');
+    p.textContent = message;
+    return p;
+  }));
+  el('review').hidden = false;
+  el('reviewTitle').focus();
+}
+
 function stopJob() {
+  dismissReview();
   clearTimeout(timer);
   active?.terminate();
   active = null;
@@ -55,7 +77,6 @@ function clearJob() {
   resultURL = resultFile = null;
   el('save').removeAttribute('href');
   el('result').hidden = true;
-  el('editor').hidden = false;
   notify();
   updateFiles();
 }
@@ -135,6 +156,7 @@ function run(event) {
     worker.onmessage = ({ data }) => {
       if (active !== worker) return;
       if (data.type === 'working') notify(data.message);
+      else if (data.type === 'review' && mode === 'sign') reviewChanges(data.changes);
       else if (data.type === 'failed') fail(data.message);
       else if (data.type === 'checked' && mode === 'check') complete(null, data.expiry);
       else if (data.type === 'signed' && mode === 'sign' && data.output instanceof Blob && data.output.size) complete(data.output);
@@ -142,7 +164,7 @@ function run(event) {
     };
     const engine = decode('engine');
     worker.postMessage({ engine, action: mode, key: el('keyFile').files[0],
-      profile: el('profile').files[0], ipa: el('ipa').files[0], passphrase: el('passphrase').value },
+      profiles: Array.from(el('profile').files), ipa: el('ipa').files[0], passphrase: el('passphrase').value },
       [engine.buffer]);
     conceal();
   } catch {
@@ -158,6 +180,19 @@ el('inputs').addEventListener('change', event => {
   notify();
   updateFiles();
 });
+el('approve').onclick = () => {
+  if (!active || el('review').hidden) return;
+  dismissReview();
+  notify('Preparing your signed copy…');
+  active.postMessage({action:'approve'});
+};
+el('back').onclick = () => {
+  stopJob();
+  el('agree').checked = false;
+  updateFiles();
+  notify('Signing stopped. Select the app and extension profiles together, or choose a matching wildcard profile.');
+  el('profile').focus();
+};
 el('cancel').onclick = el('clearFiles').onclick = el('again').onclick = clearJob;
 el('reveal').onclick = () => {
   const hidden = el('passphrase').type === 'password';
