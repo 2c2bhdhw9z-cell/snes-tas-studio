@@ -1,330 +1,547 @@
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
 import SignKit
 
+@MainActor
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @StateObject private var udid = UDIDReader()
-    @AppStorage("installHelperURL") private var helperURL = InstallServer.defaultHelper
-    @AppStorage("installLocalHTTPS") private var useLocalHTTPS = false
-    @AppStorage("compressOutput") private var compressOutput = false
-    @AppStorage("keepLongJobsRunning") private var keepLongJobsRunning = true
-    @AppStorage(SigningRunner.traceKey) private var writeTrace = true
-    @AppStorage("installAfterSigning") private var installAfterSigning = true
-    @AppStorage(AppTheme.key) private var theme = AppTheme.system.rawValue
-    @AppStorage(BackgroundRefresh.settingKey) private var checkInBackground = true
-    @AppStorage(SigningIsland.settingKey) private var showIsland = true
-    @AppStorage(DeviceInstaller.hostKey) private var pairingHost = "127.0.0.1"
-    @AppStorage(DeviceInstaller.portKey) private var pairingPort = 62078
     @StateObject private var device = DeviceInstaller()
-    @State private var webCertPassword = ""
-    /// Read by the certificate row and changed when a file is picked, so the row updates.
-    @State private var hasWebCertificate = false
-    /// The address the on-phone install answers on. Nothing used to write this, so it was
-    /// stuck at 127.0.0.1 and could never match a certificate's name.
-    @AppStorage("localHTTPSHost") private var webCertHost = "127.0.0.1"
-    @State private var banner: String?
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     NavigationLink {
-                        UDIDView(udid: udid)
-                    } label: {
-                        Text("Get Device UDID")
-                    }
-                    NavigationLink {
                         CertificatesView()
                     } label: {
-                        HStack {
-                            Text("Certificate Management")
-                            Spacer()
-                            if let cert = store.selectedCertificate {
-                                Text(cert.statusWord)
-                                    .font(.caption)
-                                    .foregroundStyle(cert.isUsable ? .green : .red)
-                            } else {
-                                Text("none").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
+                        certificateSummary
                     }
                 }
 
-                Section("Appearance") {
-                    Picker("Theme", selection: $theme) {
-                        ForEach(AppTheme.allCases) { choice in
-                            Label(choice.label, systemImage: choice.symbol).tag(choice.rawValue)
-                        }
-                    }
-                    Text(AppTheme.named(theme) == .system
-                         ? "Follows your phone's Light or Dark setting, including its night schedule."
-                         : "Signer stays \(AppTheme.named(theme).label.lowercased()) whatever the phone is set to.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                Section("Appearance") { ThemeSelector() }
 
-                Section("Installing") {
-                    Toggle("Do everything on this phone", isOn: $useLocalHTTPS)
-                    if useLocalHTTPS {
-                        Button {
-                            DocumentPicker.present(multiple: false) { urls in
-                                if let url = urls.first, let data = try? Data(contentsOf: url) {
-                                    try? data.write(to: store.root.appendingPathComponent("local-https.p12"))
-                                    // The row used to never refresh, so it looked as if the file
-                                    // had not been taken. Bump the state it reads.
-                                    hasWebCertificate = true
-                                    banner = "Web certificate added"
-                                }
-                            }
-                        } label: {
-                            LabeledContent("Web certificate (.p12)",
-                                           value: hasWebCertificate ? "added" : "choose")
-                        }
-                        // Saved on every keystroke, not only on Return: pressing Done on the
-                        // keyboard used to lose it. It goes to the Keychain, like a
-                        // certificate password, instead of plain UserDefaults.
-                        SecureField("Its password", text: $webCertPassword)
-                            .onChange(of: webCertPassword) { new in
-                                SecretStore.set(new, for: "localHTTPSPassword")
-                            }
-                        LabeledContent("Address it answers on") {
-                            TextField("127.0.0.1", text: $webCertHost)
-                                .multilineTextAlignment(.trailing)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                        }
-                        Text("iOS only installs from a secure address. Doing it all on the phone needs a "
-                             + "web certificate for a name that points back here. Nothing is uploaded.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        LabeledContent("Helper address") {
-                            TextField("https://…", text: $helperURL)
-                                .multilineTextAlignment(.trailing)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                        }
-                        Text("Only the small details file goes through this address — the app's name, "
-                             + "its ID and a link back to this phone. The app itself is always served "
-                             + "from your phone. iOS insists that one file arrives over a secure link.")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Button("Put the usual address back") { helperURL = InstallServer.defaultHelper }
-                    }
-                }
-
-                Section("Pairing file") {
-                    LabeledContent("Pairing file",
-                                   value: DeviceInstaller.hasPairingFile
-                                   ? (UserDefaults.standard.string(forKey: DeviceInstaller.fileKey) ?? "kept")
-                                   : "none yet")
-                    LabeledContent("Address") {
-                        TextField("127.0.0.1", text: $pairingHost)
-                            .multilineTextAlignment(.trailing)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                    }
-                    LabeledContent("Port") {
-                        TextField("62078", value: $pairingPort, format: .number)
-                            .multilineTextAlignment(.trailing)
-                            .keyboardType(.numberPad)
-                    }
-                    Button {
-                        Task { await device.check() }
-                    } label: {
-                        if device.busy {
-                            Label("Asking…", systemImage: "hourglass")
-                        } else {
-                            Label("Say hello to iOS's install service", systemImage: "hand.wave")
-                        }
-                    }
-                    .disabled(device.busy)
-                    if let saw = device.sawService {
-                        Label("It answered: \(saw)", systemImage: "checkmark.circle")
-                            .font(.caption).foregroundStyle(.green)
-                    }
-                    if let problem = device.problem {
-                        Label(problem, systemImage: "exclamationmark.triangle")
-                            .font(.caption).foregroundStyle(.orange)
-                    }
-                    Text("This is the way SideStore installs: instead of handing iOS a details "
-                         + "file over the web, Signer talks to the service inside iOS that the "
-                         + "Finder talks to. It needs a pairing file - tap yours on the File tab "
-                         + "and choose \"Use as the pairing file\" - and it needs that service to "
-                         + "be reachable at the address above, which on a phone means a tunnel "
-                         + "app such as StosVPN running. Say hello first: if it answers, the "
-                         + "rest will work.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-
-                Section("Signing") {
-                    Toggle("Show progress in the Dynamic Island", isOn: $showIsland)
-                    Text("Puts the job in the island at the top of the screen and on the lock "
-                         + "screen, so a long sign can be watched with Signer closed. Needs "
-                         + "iOS 16.1 or newer.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("Install as soon as it is signed", isOn: $installAfterSigning)
-                    Text("Goes straight to installing when signing finishes, the way ESign does. "
-                         + "Off leaves the app in My apps for you to install when you like.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("Keep long jobs running", isOn: $keepLongJobsRunning)
-                    Text("Keeps signing or installing a huge app alive if the screen locks or you "
-                         + "switch away. It runs only while a job is active.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("Squeeze the finished app", isOn: $compressOutput)
-                    Text(compressOutput
-                         ? "Smaller file, slower signing."
-                         : "Off is much faster, and the app installs exactly the same.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-
-                Section("Sources") {
-                    Toggle("Check my sources in the background", isOn: $checkInBackground)
-                    Text("iOS gives Signer a moment now and then - usually while charging on "
-                         + "Wi-Fi - to read your repositories and tell you if an app has a newer "
-                         + "version waiting. Nothing is downloaded or signed on its own.")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("Shortcuts can also do it: \"Check my sources\", \"Updates waiting\", "
-                         + "\"Sign an app\" and \"Install an app\" are all in the Shortcuts app "
-                         + "and work with Siri.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .onChange(of: checkInBackground) { on in
-                    Task {
-                        if on { await BackgroundRefresh.askAboutNotifications() }
-                        BackgroundRefresh.schedule()
-                    }
-                }
-
-                Section("Troubleshooting") {
-                    Toggle("Keep a trace while signing", isOn: $writeTrace)
-                    Text("Writes a small file as it signs, a line at a time. If Signer closes on its "
-                         + "own part-way through, that file still says which file and step it was on. "
-                         + "It costs nothing noticeable and is kept only on this phone.")
-                        .font(.caption).foregroundStyle(.secondary)
+                Section {
                     NavigationLink {
-                        TraceView()
+                        SigningSettings()
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Last run")
-                            Text(lastRunSummary)
-                                .font(.caption)
-                                .foregroundStyle(lastRunLooksBad ? .red : .secondary)
-                        }
+                        ToolLabel(symbol: "signature", title: "Signing")
+                    }
+                    NavigationLink {
+                        InstallingSettings()
+                    } label: {
+                        ToolLabel(symbol: "arrow.down.app", title: "Installing", color: Ink.good)
+                    }
+                    NavigationLink {
+                        DeviceSettings(udid: udid, device: device)
+                    } label: {
+                        ToolLabel(symbol: "iphone", title: "Device", detail: "UDID and pairing")
+                    }
+                    NavigationLink {
+                        SourceSettings()
+                    } label: {
+                        ToolLabel(symbol: "antenna.radiowaves.left.and.right", title: "Sources", color: Ink.good)
                     }
                 }
 
-                Section("Storage") {
-                    LabeledContent("Apps kept", value: "\(store.library.count)")
-                    LabeledContent("Space used", value: storageText)
-                    if store.leftoversFreed > 0 {
-                        Text("Freed \(ByteCountFormatter.string(fromByteCount: store.leftoversFreed, countStyle: .file)) "
-                             + "left over from a signing run that was cut short.")
-                            .font(.caption).foregroundStyle(.secondary)
+                Section {
+                    NavigationLink {
+                        DiagnosticSettings()
+                    } label: {
+                        ToolLabel(symbol: "waveform.path.ecg", title: "Diagnostics", color: Ink.warning)
                     }
-                    Button("Delete every app in My apps", role: .destructive) {
-                        store.library.forEach(store.deleteApp)
+                    NavigationLink {
+                        StorageSettings()
+                    } label: {
+                        ToolLabel(symbol: "internaldrive", title: "Storage")
                     }
-                }
-
-                Section("About") {
-                    LabeledContent("Version", value: appVersion)
-                    Text("Signs apps on the phone with its own engine, written from scratch. "
-                         + "No tracking, nothing sent anywhere.")
-                        .font(.caption).foregroundStyle(.secondary)
+                } footer: {
+                    VStack(spacing: 4) {
+                        Text("Signer \(appVersion)").fontWeight(.medium)
+                        Text("Apps are signed on this device. No tracking.")
+                    }
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity).padding(.top, 8)
                 }
             }
+            .signerList()
             .navigationTitle("Settings")
-            .overlay(alignment: .bottom) { settingsToast }
             .onAppear {
-                // Migrated from the old plain-text copy if it is still there.
-                if let saved = SecretStore.get("localHTTPSPassword") {
-                    webCertPassword = saved
-                } else if let old = UserDefaults.standard.string(forKey: "localHTTPSPassword") {
-                    webCertPassword = old
-                    SecretStore.set(old, for: "localHTTPSPassword")
-                    UserDefaults.standard.removeObject(forKey: "localHTTPSPassword")
+                // Migrate even if the user never opens the Installing page.
+                let key = "localHTTPSPassword"
+                if SecretStore.get(key) == nil, let old = UserDefaults.standard.string(forKey: key) {
+                    SecretStore.set(old, for: key)
+                    UserDefaults.standard.removeObject(forKey: key)
                 }
-                hasWebCertificate = Self.webCertificateExists
             }
         }
     }
 
-    @ViewBuilder
-    var settingsToast: some View {
-        if let banner {
-            Text(banner)
-                .font(.callout)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .padding(.bottom, 12)
-                .task(id: banner) {
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    if self.banner == banner { self.banner = nil }
+    private var certificateSummary: some View {
+        HStack(spacing: 14) {
+            Seal(size: 34)
+                .foregroundStyle(.white)
+                .frame(width: 54, height: 54)
+                .background(Ink.wash, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Certificates").font(.headline)
+                if let cert = store.selectedCertificate {
+                    Text(cert.title).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    CertificateStatus(cert: cert)
+                } else {
+                    Text("Add a certificate and profile to sign apps.")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
+            }
         }
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .combine)
     }
 
-    static var webCertificateExists: Bool {
-        FileManager.default.fileExists(
-            atPath: Paths.root.appendingPathComponent("local-https.p12").path)
-    }
-
-    /// How the last signing run ended, in plain words.
-    var lastRunSummary: String {
-        Trace.summary(of: Paths.trace) ?? Trace.summary(of: Paths.tracePrevious) ?? "nothing recorded yet"
-    }
-
-    var lastRunLooksBad: Bool {
-        lastRunSummary.hasPrefix("closed unexpectedly") || lastRunSummary.hasPrefix("stopped: ")
-    }
-
-    var storageText: String {
-        let total = store.library.reduce(0) { $0 + $1.bytes }
-        return ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
-    }
-
-    var appVersion: String {
+    private var appVersion: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
         let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
         return "\(v) (\(b))"
     }
 }
 
-/// Reads this phone's ID with no computer involved.
-struct UDIDView: View {
-    @ObservedObject var udid: UDIDReader
+private struct ThemeSelector: View {
+    @AppStorage(AppTheme.key) private var theme = AppTheme.system.rawValue
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let stacked = typeSize.isAccessibilitySize
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 8))
+        let option = stacked ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 8))
+        layout {
+            ForEach(AppTheme.allCases) { choice in
+                let selected = AppTheme.named(theme) == choice
+                Button {
+                    theme = choice.rawValue
+                } label: {
+                    option {
+                        preview(choice)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .strokeBorder(selected ? Ink.accent : Color.secondary.opacity(0.35),
+                                                  lineWidth: selected ? 2 : 1)
+                            }
+                        HStack(spacing: 4) {
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selected ? Ink.accent : Color.secondary)
+                                .accessibilityHidden(true)
+                            Text(choice.label).fontWeight(selected ? .semibold : .regular)
+                        }
+                        .font(.footnote)
+                    }
+                    .frame(maxWidth: .infinity, alignment: stacked ? .leading : .center)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(choice == .system ? "Follow system appearance" : choice.label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func preview(_ choice: AppTheme) -> some View {
+        miniature
+            .environment(\.colorScheme, choice.colorScheme ?? .light)
+            .overlay {
+                if choice == .system {
+                    miniature.environment(\.colorScheme, .dark)
+                        .mask { HStack(spacing: 0) { Color.clear; Color.black } }
+                }
+            }
+            .frame(maxWidth: 92).frame(height: 66)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .accessibilityHidden(true)
+    }
+
+    private var miniature: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Capsule().fill(.primary).frame(width: 24, height: 4)
+            RoundedRectangle(cornerRadius: 5).fill(Ink.wash).frame(height: 18)
+            ForEach(0..<2, id: \.self) { _ in
+                HStack(spacing: 4) {
+                    Circle().fill(Ink.accent).frame(width: 6, height: 6)
+                    Capsule().fill(.secondary).frame(height: 3)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Ink.canvas)
+    }
+}
+
+@MainActor
+private struct SigningSettings: View {
+    @AppStorage("compressOutput") private var compressOutput = false
+    @AppStorage("keepLongJobsRunning") private var keepLongJobsRunning = true
+    @AppStorage("installAfterSigning") private var installAfterSigning = true
+    @AppStorage(SigningIsland.settingKey) private var showIsland = true
 
     var body: some View {
         List {
+            Section {
+                Toggle("Install after signing", isOn: $installAfterSigning)
+                Toggle("Compress output", isOn: $compressOutput)
+            } header: {
+                Text("Output")
+            } footer: {
+                Text("Turn off automatic installation to install later from My Apps. Compression makes smaller files but takes longer.")
+            }
+            Section {
+                Toggle("Keep long jobs running", isOn: $keepLongJobsRunning)
+            } footer: {
+                Text("Helps signing and installation continue when you switch apps or lock the screen.")
+            }
+            Section {
+                Toggle("Live Activities", isOn: $showIsland)
+            } footer: {
+                Text("Show progress on the Lock Screen and in the Dynamic Island on supported devices with iOS 16.1 or later.")
+            }
+        }
+        .signerList()
+        .navigationTitle("Signing").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+private struct InstallingSettings: View {
+    @EnvironmentObject var store: Store
+    @AppStorage("installHelperURL") private var helperURL = InstallServer.defaultHelper
+    @AppStorage("installLocalHTTPS") private var useLocalHTTPS = false
+    @AppStorage("localHTTPSHost") private var webCertHost = "127.0.0.1"
+    @State private var webCertPassword = ""
+    @State private var hasWebCertificate = false
+    @State private var banner: String?
+    @State private var isError = false
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Use local HTTPS", isOn: $useLocalHTTPS)
+            } footer: {
+                Text(useLocalHTTPS
+                     ? "Serve the app and its installation details from this device. The web certificate must match a host that points to this device."
+                     : "The helper receives the app name, ID and a link to this device. The app itself stays on this device.")
+            }
+            if useLocalHTTPS {
+                Section("Local HTTPS") {
+                    Button(action: chooseCertificate) {
+                        LabeledContent("Web certificate (.p12)", value: hasWebCertificate ? "Replace" : "Choose")
+                    }
+                    SecureField("Web certificate password", text: $webCertPassword)
+                        .textContentType(.password)
+                        .onChange(of: webCertPassword) { new in
+                            SecretStore.set(new, for: "localHTTPSPassword")
+                        }
+                    LabeledContent("Host") {
+                        TextField("127.0.0.1", text: $webCertHost)
+                            .keyboardType(.URL).multilineTextAlignment(.trailing)
+                    }
+                }
+            } else {
+                Section("Helper address") {
+                    TextField("https://…", text: $helperURL)
+                        .keyboardType(.URL).accessibilityLabel("Helper address")
+                    Button("Restore default address") { helperURL = InstallServer.defaultHelper }
+                }
+            }
+        }
+        .signerList()
+        .autocorrectionDisabled()
+        .textInputAutocapitalization(.never)
+        .scrollDismissesKeyboard(.immediately)
+        .navigationTitle("Installing").navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom, spacing: 0) { Notice(text: $banner, isError: isError) }
+        .onAppear {
+            webCertPassword = SecretStore.get("localHTTPSPassword") ?? ""
+            hasWebCertificate = FileManager.default.fileExists(atPath: certificateURL.path)
+        }
+    }
+
+    private var certificateURL: URL { store.root.appendingPathComponent("local-https.p12") }
+
+    private func chooseCertificate() {
+        DocumentPicker.present(multiple: false) { urls in
+            guard let url = urls.first else { return }
+            do {
+                try Data(contentsOf: url).write(to: certificateURL, options: .atomic)
+                hasWebCertificate = true
+                isError = false
+                banner = "Web certificate added"
+            } catch {
+                isError = true
+                banner = error.localizedDescription
+            }
+        }
+    }
+}
+
+@MainActor
+private struct DeviceSettings: View {
+    @ObservedObject var udid: UDIDReader
+    @ObservedObject var device: DeviceInstaller
+    @AppStorage(DeviceInstaller.hostKey) private var pairingHost = "127.0.0.1"
+    @AppStorage(DeviceInstaller.portKey) private var pairingPort = 62078
+    @AppStorage(DeviceInstaller.fileKey) private var pairingFile = "kept"
+
+    var body: some View {
+        List {
+            Section {
+                NavigationLink {
+                    UDIDView(udid: udid)
+                } label: {
+                    ToolLabel(symbol: "number", title: "Device UDID")
+                }
+            }
+            Section {
+                LabeledContent("Pairing file", value: DeviceInstaller.hasPairingFile ? pairingFile : "None")
+                LabeledContent("Address") {
+                    TextField("127.0.0.1", text: $pairingHost)
+                        .multilineTextAlignment(.trailing)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                }
+                LabeledContent("Port") {
+                    TextField("62078", value: $pairingPort, format: .number.grouping(.never))
+                        .multilineTextAlignment(.trailing).keyboardType(.numberPad)
+                }
+            } header: {
+                Text("Pairing")
+            } footer: {
+                Text("To install through the iOS device service, select a pairing file in Files and start a tunnel app such as StosVPN.")
+            }
+            Section {
+                Button {
+                    Task { await device.check() }
+                } label: {
+                    if device.busy {
+                        HStack { ProgressView(); Text("Checking…") }
+                    } else {
+                        Label("Check install service", systemImage: "network")
+                    }
+                }
+                .disabled(device.busy)
+                if let saw = device.sawService {
+                    Label("Connected: \(saw)", systemImage: "checkmark.circle")
+                        .font(.subheadline).foregroundStyle(Ink.good)
+                }
+                if let problem = device.problem {
+                    Label(problem, systemImage: "exclamationmark.triangle")
+                        .font(.subheadline).foregroundStyle(Ink.warning)
+                }
+            }
+        }
+        .signerList()
+        .scrollDismissesKeyboard(.immediately)
+        .navigationTitle("Device").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+struct UDIDView: View {
+    @ObservedObject var udid: UDIDReader
+    @EnvironmentObject private var store: Store
+    @State private var notice: String?
+    @State private var includeSerial = false
+    @State private var listed: [ListedID] = []
+
+    private struct ListedID: Sendable {
+        let source: String
+        let value: String
+    }
+
+    var body: some View {
+        let imported = store.profiles.map { store.profileURL(for: $0) }
+        List {
             if let id = udid.udid {
                 Section {
-                    Text(id).font(.footnote.monospaced()).textSelection(.enabled)
-                    Button("Copy") { UIPasteboard.general.string = id }
+                    copyableID(id)
+                } header: {
+                    Text("UDID received from Settings")
+                } footer: {
+                    Text("Signer received the ID even if Settings couldn’t finish installing the profile.")
                 }
                 if let serial = udid.serial {
-                    Section("Serial") { Text(serial).font(.footnote.monospaced()) }
+                    Section("Serial number") { Text(serial).font(.footnote.monospaced()).textSelection(.enabled) }
                 }
             } else {
                 Section {
-                    Button {
-                        Task { await udid.start() }
-                    } label: {
-                        if udid.isWaiting {
-                            Label("Waiting for iOS…", systemImage: "hourglass")
-                        } else {
-                            Label("Read this phone's ID", systemImage: "iphone")
+                    if udid.isWaiting && udid.error == nil {
+                        HStack {
+                            ProgressView()
+                            Text(udid.profileSent ? "Profile sent. Waiting for Settings…" : "Waiting for profile download…")
                         }
+                    } else {
+                        Button {
+                            Task { await udid.start(includeSerial: includeSerial) }
+                        } label: {
+                            Label(udid.error == nil ? "Read device ID" : "Try Again", systemImage: "iphone")
+                        }
+                        Toggle("Also request serial number", isOn: $includeSerial)
                     }
+                    if udid.isWaiting {
+                        Button("Cancel", role: .cancel) { udid.stop() }
+                    }
+                } header: {
+                    Text("Read through iOS Settings")
                 } footer: {
-                    Text("iOS will ask to install a small profile. It sends your phone's ID back to "
-                         + "Signer on this phone and nowhere else. You can delete the profile afterwards.")
+                    if let error = udid.error {
+                        Label(error, systemImage: "exclamationmark.circle").foregroundStyle(Ink.danger)
+                    } else if udid.profileSent {
+                        Text("Open Settings → Profile Downloaded. Review and install “Read this phone’s ID” within two minutes. Return here even if Settings reports an error.")
+                    } else if udid.isWaiting {
+                        Text("Allow the download in your browser, then open Settings → Profile Downloaded.")
+                    } else {
+                        Text("The profile sends the requested details to Signer on this phone only.")
+                    }
                 }
             }
-            if let e = udid.error {
-                Section { Text(e).font(.caption).foregroundStyle(.red) }
+            if !listed.isEmpty {
+                Section("Profile-listed UDIDs · No install needed") {
+                    ForEach(listed, id: \.source) { entry in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(entry.source).font(.headline)
+                            Text("Profile-listed UDID, not a verified reading of this phone.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                            copyableID(entry.value, fromProfile: true)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
             }
         }
-        .navigationTitle("Device UDID")
-        .navigationBarTitleDisplayMode(.inline)
+        .signerList()
+        .navigationTitle("Device UDID").navigationBarTitleDisplayMode(.inline)
+        .safeAreaInset(edge: .bottom, spacing: 0) { Notice(text: $notice) }
+        .task(id: imported) {
+            listed = []
+            let scan = Task.detached(priority: .utility) {
+                let embedded = Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")
+                var results: [ListedID] = []
+                for (index, url) in ([embedded] + imported).enumerated() {
+                    if Task.isCancelled { break }
+                    guard url.isFileURL, let profile = try? ProvisioningProfile(url: url),
+                          !profile.isEnterprise, let id = UDIDRequest.singleDevice(profile.devices) else { continue }
+                    let source = index == 0 ? "Signer’s embedded profile" : "Imported profile \(index)"
+                    results.append(ListedID(source: source, value: id))
+                }
+                return results
+            }
+            let results = await withTaskCancellationHandler(operation: { await scan.value }, onCancel: { scan.cancel() })
+            guard !Task.isCancelled else { return }
+            listed = results
+        }
+    }
+
+    private func copyableID(_ id: String, fromProfile: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(id).font(.footnote.monospaced()).textSelection(.enabled)
+            Button {
+                UIPasteboard.general.setItems([["public.utf8-plain-text": id]], options: [.localOnly: true])
+                notice = fromProfile ? "Profile-listed UDID copied" : "UDID copied"
+            } label: {
+                Label(fromProfile ? "Copy profile-listed UDID" : "Copy UDID", systemImage: "doc.on.doc")
+            }
+        }
+    }
+}
+
+private struct SourceSettings: View {
+    @AppStorage(BackgroundRefresh.settingKey) private var checkInBackground = false
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Background updates", isOn: $checkInBackground)
+            } footer: {
+                Text("Switching tabs never refreshes sources. Pull down in Sources or My Apps to check for updates. Turn this on to also let iOS check in the background and notify you.")
+            }
+            Section("Siri and Shortcuts") {
+                ToolLabel(symbol: "square.stack.3d.up", title: "Available in Shortcuts",
+                          detail: "Check my sources, Updates waiting, Sign an app and Install an app.")
+            }
+        }
+        .signerList()
+        .navigationTitle("Sources").navigationBarTitleDisplayMode(.inline)
+        .onChange(of: checkInBackground) { on in
+            Task {
+                if on { await BackgroundRefresh.askAboutNotifications() }
+                else { await SourceLoader.shared.cancelBackgroundChecks() }
+                BackgroundRefresh.schedule()
+            }
+        }
+    }
+}
+
+@MainActor
+private struct DiagnosticSettings: View {
+    @AppStorage(SigningRunner.traceKey) private var writeTrace = true
+
+    var body: some View {
+        let summary = Trace.summary(of: Paths.trace) ?? Trace.summary(of: Paths.tracePrevious) ?? "No trace yet"
+        let failed = summary.hasPrefix("closed unexpectedly") || summary.hasPrefix("stopped: ")
+        List {
+            Section {
+                Toggle("Record signing trace", isOn: $writeTrace)
+            } footer: {
+                Text("Save each step on this device so you can see where signing stopped if the app closes unexpectedly.")
+            }
+            Section {
+                NavigationLink {
+                    TraceView()
+                } label: {
+                    ToolLabel(symbol: failed ? "exclamationmark.triangle" : "doc.text", title: "Last run",
+                              detail: summary, color: failed ? Ink.danger : Ink.accent)
+                }
+            }
+        }
+        .signerList()
+        .navigationTitle("Diagnostics").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+@MainActor
+private struct StorageSettings: View {
+    @EnvironmentObject var store: Store
+    @State private var confirmingClear = false
+
+    var body: some View {
+        List {
+            Section("My Apps") {
+                LabeledContent("Apps", value: String(store.library.count))
+                LabeledContent("Total size", value: storageText)
+                if store.leftoversFreed > 0 {
+                    let freed = ByteCountFormatter.string(fromByteCount: store.leftoversFreed, countStyle: .file)
+                    Label("Recovered \(freed) from an interrupted signing job.", systemImage: "checkmark.circle")
+                        .font(.subheadline).foregroundStyle(Ink.good)
+                }
+            }
+            Section {
+                Button(role: .destructive) {
+                    confirmingClear = true
+                } label: {
+                    Label("Clear library", systemImage: "trash")
+                }
+                .disabled(store.library.isEmpty)
+                .confirmationDialog("Clear My Apps?", isPresented: $confirmingClear, titleVisibility: .visible) {
+                    Button("Clear library", role: .destructive) { store.library.forEach(store.deleteApp) }
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("This removes all entries and deletes copies stored only in My Apps. Files and installed apps are not affected. This can’t be undone.")
+                }
+            }
+        }
+        .signerList()
+        .navigationTitle("Storage").navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var storageText: String {
+        let total = store.library.reduce(0) { $0 + $1.bytes }
+        return ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file)
     }
 }

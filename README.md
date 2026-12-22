@@ -2,10 +2,9 @@
 
 An iPhone app that signs other iPhone apps, on the phone, with no computer.
 
-Everything here is written from scratch. The signing engine is ours — not zsign,
-which every other on-device signer (ESign, GBox, Feather, KSign, VexSign, ProSign)
-runs underneath. See [docs/RESEARCH.md](docs/RESEARCH.md) for what the others do and
-how that was worked out, and [docs/PLAN.md](docs/PLAN.md) for where this is going.
+The iPhone app and Telegram Mini App use our [Swift SignKit](Packages/SignKit) engine.
+It implements Apple’s signing formats; the web version compiles the same signing code to WebAssembly.
+See [docs/RESEARCH.md](docs/RESEARCH.md) for comparisons and [docs/PLAN.md](docs/PLAN.md) for the roadmap.
 [docs/AUDIT.md](docs/AUDIT.md) is every file read line by line, with all 137 problems found
 in it, numbered. [docs/NEXT.md](docs/NEXT.md) is what people would want next — features worth
 adding, fixes that come first, and what is only half built — and
@@ -34,15 +33,31 @@ most of the second.
   else by name.
 - **Shows what is inside an app**: every program in it, everything each one links, what its
   signature says, and one tap to take a carried library out.
-- **Keeps source apps up to date.** My apps says when a source has a newer version; one tap
-  downloads it, signs it and installs it.
+- **Checks sources on demand.** Pull down in Sources or My Apps, or use Check my sources
+  in Shortcuts. Adding a source fetches just the new list. Launch restores the last good
+  lists from the local cache; changing tabs never refreshes them. If the cache is empty,
+  tap Refresh All Sources or open a source and tap Load Apps. Background checks are opt-in
+  under Settings → Sources. One tap on Update downloads, signs and starts installation.
 - **Light, dark, or follow the phone.**
 - **Handles multi-gigabyte apps.** Imports, downloads, unpacking, resource hashing,
   Mach-O signing, packing and installation all stream in small chunks. A 2 GB app is
   never loaded into memory; ZIP64 covers archives that pass 4 GB; long jobs stay alive
   when the screen locks; disk room is checked from the real unpacked sizes first.
 - **Installs from the phone itself.** The app is served by the phone; nothing is uploaded.
-- **Reads the phone's own ID** with no computer.
+- **Device UDID.** Settings → Device → Device UDID can show a single ID listed in a
+  provisioning profile (not proof of this phone’s ID), or request a live reading through
+  iOS Settings. The local callback stays on the phone. Return to Signer to check the result.
+
+## Telegram options
+
+[Public SignerKit Mini App](TelegramSigner/Public/README.md) signs on each visitor’s
+own device, with a 500 MiB IPA limit. It shares SignKit with the iOS app, not its
+storage or signing identities. The Telegram chat menu is a separate service.
+
+[TelegramSigner](TelegramSigner/README.md) is a separate, self-hosted, single-owner bot for
+small developer builds. It reuses SignKit, not the iPhone app or its storage. Signing keys
+stay on the private host; Telegram receives both IPAs, including the embedded provisioning
+profile in the output. The companion is not an installation service.
 
 ## Layout
 

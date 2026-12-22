@@ -160,7 +160,7 @@ final class SigningRunner: ObservableObject {
     }
 
     /// The quick half: copy the file into place if needed, write the icon, add the entry.
-    static func addToLibrary(_ url: URL, info: IPAInfo) -> LibraryApp {
+    static func addToLibrary(_ url: URL, info: IPAInfo, source: SourceApp? = nil) -> LibraryApp {
         let store = Store.shared
         let inFileList = url.standardizedFileURL.path.hasPrefix(Paths.files.standardizedFileURL.path + "/")
         let name = inFileList ? url.lastPathComponent : "import-\(UUID().uuidString.prefix(8)).ipa"
@@ -178,7 +178,8 @@ final class SigningRunner: ObservableObject {
                              version: info.version, fileName: name,
                              filePath: inFileList ? dest.path : nil, isSigned: false,
                              signedWithCertificateID: nil, added: Date(),
-                             bytes: info.bytes, iconFileName: iconName)
+                             bytes: info.bytes, iconFileName: iconName,
+                             sourceName: source?.sourceName, sourceURL: source?.sourceURL)
         store.addToLibrary(app)
         return app
     }

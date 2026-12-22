@@ -54,6 +54,7 @@ final class InstallServer: ObservableObject {
             payloadSize = (try? FileManager.default.attributesOfItem(atPath: ipa.path)[.size] as? Int) ?? 0
             icon = iconPNG
             let p = try await startListener(route: route)
+            guard !Task.isCancelled else { return }
             port = p
             let base: String
             switch route {
@@ -74,6 +75,7 @@ final class InstallServer: ObservableObject {
             // server would (correctly) refuse its own certificate.
             if case .helper = route {
                 try await checkWeAnswer(port: p)
+                guard !Task.isCancelled else { return }
             }
 
             let manifestURL: String
@@ -85,12 +87,14 @@ final class InstallServer: ObservableObject {
                 manifestURL = try await helperManifestURL(helper, ipaURL: "\(base)/app.ipa",
                                                           bundleID: bundleID, version: version, title: title)
             }
+            guard !Task.isCancelled else { return }
             let link = "itms-services://?action=download-manifest&url="
                 + manifestURL.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!
             stage = .askedIOS
             note("Asked iOS to install")
             await open(link)
         } catch {
+            guard !Task.isCancelled else { return }
             stage = .failed(friendly(error))
             note("Could not start: \(friendly(error))")
             stop()
@@ -114,9 +118,11 @@ final class InstallServer: ObservableObject {
     // MARK: - the server
 
     private func startListener(route: Route) async throws -> UInt16 {
-        // Loopback first (only this phone may connect), then the plain bind that build 38
-        // used, so a phone that dislikes the stricter form still installs instead of failing.
-        for loopbackOnly in [true, false] {
+        // Both install routes are local. A busy port is a reason to try the next
+        // one, not to expose the IPA on every interface.
+        for candidate in InstallServer.ports {
+            try Task.checkCancellation()
+            guard let port = NWEndpoint.Port(rawValue: candidate) else { continue }
             let params: NWParameters
             switch route {
             case .localHTTPS(let p12, let password, _):
@@ -125,44 +131,25 @@ final class InstallServer: ObservableObject {
                 params = .tcp
             }
             params.allowLocalEndpointReuse = true
-
-            // A fixed, known port (with a few spares) rather than "any port". Before the
-            // listener is ready, iOS reports its port as 0, and build 16 handed iOS
-            // "127.0.0.1:0" — an address nothing listens on. Now we only carry on once
-            // the listener says it is ready, and the port is one we chose ourselves.
-            var lastError: Error?
-            for candidate in InstallServer.ports {
-                guard let port = NWEndpoint.Port(rawValue: candidate) else { continue }
-                do {
-                    // Loopback only, and pinned to the SAME port the manifest is about to
-                    // name. Build 41 set this to `.any` while `on: port` asked for a fixed
-                    // one; when both are given the required endpoint wins, so the listener
-                    // could bind a port other than the one iOS was told about. iOS then
-                    // fetched an address with nothing behind it, and every install —
-                    // including Signer signing itself — failed. Same value here keeps the
-                    // two honest.
-                    if loopbackOnly {
-                        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
-                    }
-                    let l = try NWListener(using: params, on: port)
-                    l.newConnectionHandler = { [weak self] conn in
-                        Task { @MainActor in self?.handle(conn) }
-                    }
-                    if try await InstallServer.waitUntilReady(l) {
-                        listener = l
-                        // The port the listener really reports beats the one we hoped for,
-                        // so a manifest can never point where the server is not.
-                        return l.port?.rawValue ?? candidate
-                    }
-                    l.cancel()
-                } catch {
-                    lastError = error
+            let l: NWListener
+            do {
+                l = try NWListener.loopback(using: params, port: port)
+            } catch {
+                if candidate == InstallServer.ports.last { throw error }
+                continue
+            }
+            l.newConnectionHandler = { [weak self, weak l] conn in
+                Task { @MainActor in
+                    guard let self, let l, self.listener === l else { conn.cancel(); return }
+                    self.handle(conn)
                 }
             }
-            if !loopbackOnly {
-                throw SignKitError.io("the phone would not let Signer serve the app"
-                                      + (lastError.map { " (\($0.localizedDescription))" } ?? ""))
-            }
+            listener = l
+            let boundPort = await l.startAndWaitForPort()
+            guard !Task.isCancelled, listener === l else { l.cancel(); throw CancellationError() }
+            if let boundPort { return boundPort }
+            listener = nil
+            l.cancel()
         }
         throw SignKitError.io("the phone would not let Signer serve the app")
     }
@@ -193,31 +180,6 @@ final class InstallServer: ObservableObject {
         }
     }
 
-    /// Starts the listener and waits until it is actually accepting connections.
-    /// Returns false if that port could not be used.
-    static func waitUntilReady(_ listener: NWListener) async throws -> Bool {
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Bool, Error>) in
-            let once = OnceFlag()
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    if once.claim() { cont.resume(returning: true) }
-                case .failed, .cancelled:
-                    if once.claim() { cont.resume(returning: false) }
-                case .waiting:
-                    // Port busy or not allowed: give up on this one, try the next.
-                    if once.claim() { cont.resume(returning: false) }
-                default:
-                    break
-                }
-            }
-            listener.start(queue: .global(qos: .userInitiated))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-                if once.claim() { cont.resume(returning: false) }
-            }
-        }
-    }
-
     private func handle(_ conn: NWConnection) {
         connections.append(conn)
         conn.start(queue: .global(qos: .userInitiated))
@@ -234,6 +196,7 @@ final class InstallServer: ObservableObject {
     }
 
     private func respond(method: String, to path: String, request: String, on conn: NWConnection) {
+        guard connections.contains(where: { $0 === conn }) else { return }
         func send(_ body: Data, _ type: String) {
             var head = "HTTP/1.1 200 OK\r\n"
             head += "Content-Type: \(type)\r\n"
@@ -299,6 +262,7 @@ final class InstallServer: ObservableObject {
                 try? handle.close()
                 conn.send(content: nil, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
                 Task { @MainActor in
+                    guard self.connections.contains(where: { $0 === conn }) else { return }
                     // A partial request may be followed by another one. Only call it
                     // handed off once iOS reached the end of the app.
                     if end + 1 >= self.payloadSize {
@@ -314,15 +278,19 @@ final class InstallServer: ObservableObject {
                     try? handle.close()
                     conn.cancel()
                     Task { @MainActor in
-                        self?.stage = .failed("iOS stopped downloading the app")
-                        self?.stop()
+                        guard let self, self.connections.contains(where: { $0 === conn }) else { return }
+                        self.stage = .failed("iOS stopped downloading the app")
+                        self.stop()
                     }
                     return
                 }
                 remaining -= chunk.count
                 sent += chunk.count
                 Task { @MainActor in
-                    guard let self else { return }
+                    guard let self, self.connections.contains(where: { $0 === conn }) else {
+                        try? handle.close()
+                        return
+                    }
                     self.bytesSent = start + sent
                     if self.payloadSize > 0 {
                         self.stage = .downloading(min(1, Double(self.bytesSent) / Double(self.payloadSize)))
@@ -445,15 +413,3 @@ final class InstallServer: ObservableObject {
 #if canImport(UIKit)
 import UIKit
 #endif
-
-/// Makes sure a continuation is resumed exactly once, whichever callback fires first.
-final class OnceFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-    func claim() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
-    }
-}

@@ -24,22 +24,20 @@ struct SignerApp: App {
 
 struct RootView: View {
     @EnvironmentObject var store: Store
-    @State private var tab = Tab.files
+    @State private var tab = Tab.apps
     @AppStorage(AppTheme.key) private var theme = AppTheme.system.rawValue
 
-    enum Tab: Hashable { case files, apps, sources, settings }
+    enum Tab: Hashable { case apps, files, sources, settings }
 
     var body: some View {
         TabView(selection: $tab) {
-            FilesView()
-                .tabItem { Label("File", systemImage: "folder") }
-                .tag(Tab.files)
-
-            // Signing lives inside My apps: the list is where apps are, so the Sign screen
-            // opens from the app you picked instead of being a tab that starts empty.
-            LibraryView()
-                .tabItem { Label("My apps", systemImage: "square.grid.2x2") }
+            LibraryView(openSources: { tab = .sources })
+                .tabItem { Label("My Apps", systemImage: "square.grid.2x2") }
                 .tag(Tab.apps)
+
+            FilesView()
+                .tabItem { Label("Files", systemImage: "folder") }
+                .tag(Tab.files)
 
             SourcesView()
                 .tabItem { Label("Sources", systemImage: "antenna.radiowaves.left.and.right") }
@@ -49,6 +47,7 @@ struct RootView: View {
                 .tabItem { Label("Settings", systemImage: "gearshape") }
                 .tag(Tab.settings)
         }
+        .tint(Ink.accent)
         // Tapping "Sign this app" on a file goes to My apps, which opens the Sign screen
         // on that app. The app's ID is kept in the store rather than passed in the
         // notification, so it still works when My apps has never been shown (cold launch).
@@ -66,11 +65,8 @@ struct RootView: View {
                 IPASigner.clearLeftovers()
             }.value
             if freed > 0 { store.leftoversFreed = freed }
-            // Reading the sources at launch is what lets My apps say an update is waiting
-            // without opening the Sources tab first.
-            await SourceLoader.shared.refreshAll(store.sources)
-            // The switch defaults to on, so the permission question has to be asked here,
-            // not only when the switch is changed.
+            // Only restore saved catalogs. Pulling down explicitly requests a network refresh.
+            await SourceLoader.shared.restore(store.sources)
             if BackgroundRefresh.isOn { await BackgroundRefresh.askAboutNotifications() }
         }
         // One place for "Imported successfully", the password prompt and any complaint.

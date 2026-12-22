@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
 import Dispatch
+#endif
 
 /// Apple's code-signing blob types.
 public enum BlobMagic {
@@ -171,29 +173,30 @@ public struct CodeDirectory {
         let size = pageSize
         let limit = codeLimit
 
-        if pages < 8 {
-            codeHashes = (0..<pages).map { i in
-                let start = i * size
-                return Hasher.hash(kind, data.sub(start, min(size, limit - start)))
-            }
-            return
-        }
-
-        var results = [Data](repeating: Data(), count: pages)
-        data.withUnsafeBytes { raw in
-            let base = raw.baseAddress!
-            results.withUnsafeMutableBufferPointer { out in
-                let buffer = out
-                DispatchQueue.concurrentPerform(iterations: pages) { i in
-                    let start = i * size
-                    let count = min(size, limit - start)
-                    let page = UnsafeRawBufferPointer(start: base + start, count: count)
-                    var hasher = Hasher(kind)
-                    hasher.update(page)
-                    buffer[i] = hasher.finish()
+        #if canImport(Dispatch)
+        if pages >= 8 {
+            var results = [Data](repeating: Data(), count: pages)
+            data.withUnsafeBytes { raw in
+                let base = raw.baseAddress!
+                results.withUnsafeMutableBufferPointer { out in
+                    let buffer = out
+                    DispatchQueue.concurrentPerform(iterations: pages) { i in
+                        let start = i * size
+                        let count = min(size, limit - start)
+                        let page = UnsafeRawBufferPointer(start: base + start, count: count)
+                        var hasher = Hasher(kind)
+                        hasher.update(page)
+                        buffer[i] = hasher.finish()
+                    }
                 }
             }
+            codeHashes = results
+            return
         }
-        codeHashes = results
+        #endif
+        codeHashes = (0..<pages).map { i in
+            let start = i * size
+            return Hasher.hash(kind, data.sub(start, min(size, limit - start)))
+        }
     }
 }

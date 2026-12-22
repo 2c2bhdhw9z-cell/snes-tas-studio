@@ -12,7 +12,7 @@ struct SelectionCheck: View {
     var body: some View {
         Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
             .font(.title3)
-            .foregroundStyle(isOn ? Color.accentColor : Color.secondary)
+            .foregroundStyle(isOn ? Ink.accent : Color.secondary)
             .frame(width: 26)
             .accessibilityHidden(true)
     }
@@ -35,6 +35,8 @@ struct SelectionBar: View {
     var body: some View {
         HStack(spacing: 14) {
             Button(allOn ? "None" : "All", action: selectAll)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityLabel(allOn ? "Deselect all" : "Select all")
                 .buttonStyle(.borderless)
 
             Spacer(minLength: 8)
@@ -47,18 +49,20 @@ struct SelectionBar: View {
 
             Button(role: .destructive, action: delete) {
                 Label("Delete", systemImage: "trash")
+                    .labelStyle(.iconOnly)
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(.borderless)
             .disabled(count == 0)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 4)
         .background(.bar)
         .overlay(alignment: .top) { Divider() }
     }
 
     var pickedText: String {
-        guard count > 0 else { return "Choose \(unit)s" }
+        guard count > 0 else { return "Select \(unit)s" }
         return "\(count) \(unit)" + (count == 1 ? "" : "s")
     }
 }

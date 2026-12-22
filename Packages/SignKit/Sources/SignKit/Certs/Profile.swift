@@ -7,7 +7,6 @@ public struct ProvisioningProfile {
     public let plist: [String: Any]
 
     public init(data: Data) throws {
-        der = data
         // The file is a CMS signed blob; the plist sits in the content OCTET STRING.
         var payload: Data?
         if let top = try? DERNode.parse(data),
@@ -25,10 +24,17 @@ public struct ProvisioningProfile {
                 payload = data.sub(start, end + 8 - start)
             }
         }
-        guard let p = payload,
-              let dict = try PropertyListSerialization.propertyList(from: p, format: nil) as? [String: Any] else {
+        guard let payload else { throw SignKitError.malformed("this is not a provisioning profile") }
+        try self.init(envelope: data, payload: payload)
+    }
+
+    // The browser verifies the CMS eContent first. Parse those exact bytes,
+    // never a second plist found by scanning the rest of the envelope.
+    init(envelope: Data, payload: Data) throws {
+        guard let dict = try PropertyListSerialization.propertyList(from: payload, format: nil) as? [String: Any] else {
             throw SignKitError.malformed("this is not a provisioning profile")
         }
+        der = envelope
         plist = dict
     }
 

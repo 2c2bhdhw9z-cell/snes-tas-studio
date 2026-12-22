@@ -1,143 +1,156 @@
 import Foundation
 import Network
-import SignKit
+import Combine
 #if canImport(UIKit)
 import UIKit
 #endif
 
 /// Reads this phone's device ID (its "UDID") without a computer.
 ///
-/// The trick, which ESign also uses: the app runs a tiny web server, hands iOS a
-/// configuration profile that asks for the device ID, and iOS posts the answer back
-/// to that server. Nothing leaves the phone — the address in the profile is 127.0.0.1.
+/// iOS posts the requested attributes to a temporary server on 127.0.0.1.
+/// The profile and the reply stay on this device.
 @MainActor
 final class UDIDReader: ObservableObject {
-    @Published var udid: String?
-    @Published var serial: String?
-    @Published var isWaiting = false
-    @Published var error: String?
+    @Published private(set) var udid: String?
+    @Published private(set) var serial: String?
+    @Published private(set) var isWaiting = false
+    @Published private(set) var profileSent = false
+    @Published private(set) var error: String?
 
     private var listener: NWListener?
     private var connections: [NWConnection] = []
-    /// The port the profile names. Read back from the listener rather than assumed, so the
-    /// profile can never point somewhere nothing is listening.
-    private var port: UInt16 = 0
-    private static let preferredPort: UInt16 = 14_302
+    private var timeout: Task<Void, Never>?
+    private var includeSerial = false
+    private(set) var profileURL: URL?
 
-    func start() async {
+    func start(includeSerial: Bool = false) async {
         stop()
+        self.includeSerial = includeSerial
         error = nil
+        udid = nil
+        serial = nil
         isWaiting = true
+        let server: NWListener
         do {
-            let params = NWParameters.tcp
-            params.allowLocalEndpointReuse = true
-            guard let nwPort = NWEndpoint.Port(rawValue: UDIDReader.preferredPort) else { return }
-            // Loopback only: nothing on the Wi-Fi may POST a device ID before the real phone.
-            // Pinned to the same port the profile names. Build 41 asked for `.any` here
-            // while binding a fixed port; the required endpoint wins, so the reader could
-            // listen somewhere else and iOS would post the ID to a dead address.
-            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
-            let l = try NWListener(using: params, on: nwPort)
-            l.newConnectionHandler = { [weak self] conn in
-                Task { @MainActor in self?.handle(conn) }
-            }
-            // waitUntilReady starts the listener and waits for it to accept connections.
-            // The profile is opened only after that, so iOS is never sent to an address
-            // that is not listening yet.
-            guard try await InstallServer.waitUntilReady(l) else {
-                l.cancel()
-                isWaiting = false
-                self.error = "The local reader could not take port \(UDIDReader.preferredPort). "
-                    + "Another app may be using it."
-                return
-            }
-            listener = l
-            port = l.port?.rawValue ?? UDIDReader.preferredPort
-            #if canImport(UIKit)
-            if let url = URL(string: "http://127.0.0.1:\(port)/profile") {
-                await UIApplication.shared.open(url)
-            }
-            #endif
+            // The profile is generated here, so let the OS choose a free loopback port.
+            server = try NWListener.loopback()
         } catch {
-            isWaiting = false
-            self.error = "Could not start the local reader: \(error.localizedDescription)"
+            fail("Could not start the local reader. Tap Try Again.")
+            return
         }
+        listener = server
+        server.newConnectionHandler = { [weak self, weak server] conn in
+            Task { @MainActor in
+                guard let self, let server, self.listener === server, self.profileURL != nil,
+                      self.connections.count < 12 else { conn.cancel(); return }
+                self.connections.append(conn)
+                conn.start(queue: .global(qos: .userInitiated))
+                self.receive(conn, buffer: Data())
+            }
+        }
+        let port = await server.startAndWaitForPort()
+        guard listener === server else { return } // Cancel or a newer attempt won.
+        guard !Task.isCancelled else { stop(); return }
+        guard let port, let url = URL(string: "http://127.0.0.1:\(port)/profile") else {
+            fail("The local reader didn’t start. Tap Try Again to request another port.")
+            return
+        }
+        profileURL = url
+        // Keep the reader alive until stop() balances KeepAwake, even if the view goes away.
+        timeout = Task {
+            do { try await Task.sleep(nanoseconds: 120_000_000_000) } catch { return }
+            guard listener === server, udid == nil else { return }
+            fail(error ?? (profileSent
+                ? "Profile sent, but no device ID came back from Settings. Try again with a new profile."
+                : "The browser didn’t download the profile in time. Tap Try Again and allow the download."))
+        }
+        #if canImport(UIKit)
+        // Safari and Settings are in front while the profile talks back to Signer.
+        KeepAwake.shared.begin("reading device ID")
+        let opened = await UIApplication.shared.open(url)
+        if listener === server && !opened && !profileSent && udid == nil {
+            fail("iOS couldn’t open the profile. Check your default browser and try again.")
+        }
+        #endif
+    }
+
+    private func fail(_ message: String) {
+        stop()
+        error = message
     }
 
     func stop() {
-        listener?.cancel(); listener = nil
+        listener?.cancel()
+        listener = nil
         connections.forEach { $0.cancel() }
         connections.removeAll()
+        timeout?.cancel()
+        timeout = nil
+        #if canImport(UIKit)
+        if profileURL != nil { KeepAwake.shared.end() }
+        #endif
+        profileURL = nil
+        profileSent = false
         isWaiting = false
     }
 
-    private func handle(_ conn: NWConnection) {
-        connections.append(conn)
-        conn.start(queue: .global(qos: .userInitiated))
-        receive(conn, buffer: Data())
-    }
-
     private func receive(_ conn: NWConnection, buffer: Data) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, _ in
-            guard let self else { return }
-            var all = buffer
-            if let data { all.append(data) }
-            let text = String(data: all.prefix(2048), encoding: .utf8) ?? ""
-            let isPost = text.hasPrefix("POST")
-            // Keep reading a POST until the body has arrived.
-            if isPost, !complete, !all.contains(Data("</plist>".utf8)) {
-                Task { @MainActor in self.receive(conn, buffer: all) }
-                return
-            }
-            Task { @MainActor in self.respond(request: text, body: all, on: conn) }
-        }
-    }
-
-    private func respond(request: String, body: Data, on conn: NWConnection) {
-        func reply(_ data: Data, _ type: String) {
-            var head = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\n"
-            head += "Content-Length: \(data.count)\r\nConnection: close\r\n\r\n"
-            conn.send(content: Data(head.utf8) + data, completion: .contentProcessed { _ in conn.cancel() })
-        }
-
-        if request.hasPrefix("POST") {
-            // iOS posts a signed plist; the values we want sit inside it.
-            if let start = body.find(Data("<?xml".utf8)),
-               let end = body.find(Data("</plist>".utf8), from: start) {
-                let plistData = body.sub(start, end + 8 - start)
-                if let dict = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any] {
-                    udid = dict["UDID"] as? String
-                    serial = dict["SERIAL"] as? String
-                    isWaiting = false
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, complete, error in
+            Task { @MainActor in
+                guard let self, self.connections.contains(where: { $0 === conn }),
+                      let server = self.listener, let port = server.port?.rawValue, port > 0 else { return }
+                guard error == nil, data?.isEmpty == false || (complete && !buffer.isEmpty) else {
+                    self.close(conn); return
+                }
+                var all = buffer
+                if let data { all.append(data) }
+                switch UDIDRequest.parse(all, complete: complete) {
+                case .incomplete:
+                    self.receive(conn, buffer: all)
+                case .profileDownload where self.udid == nil:
+                    let profile = UDIDRequest.profile(port: port, includeSerial: self.includeSerial)
+                    self.reply(on: conn, UDIDRequest.response(type: "application/x-apple-aspen-config", data: profile)) {
+                        self.profileSent = true
+                    }
+                case .invalid:
+                    self.reply(on: conn, UDIDRequest.response("400 Bad Request"))
+                    if self.udid == nil && all.starts(with: "POST /udid ".utf8) {
+                        self.error = "Settings replied without a readable device ID. Try again with a new profile."
+                    }
+                case .device(let id, let serial) where self.udid == nil:
+                    self.error = nil
+                    self.serial = self.includeSerial ? serial : nil
+                    self.udid = id
+                    // Settings may not follow the redirect. The reading is already usable.
+                    self.timeout?.cancel()
+                    self.timeout = Task {
+                        do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+                        guard self.listener === server else { return }
+                        self.stop()
+                    }
+                    self.reply(on: conn, UDIDRequest.redirect(port: port))
+                case .done where self.udid != nil:
+                    self.reply(on: conn, UDIDRequest.completion) { self.stop() }
+                default:
+                    self.reply(on: conn, UDIDRequest.response("404 Not Found"))
                 }
             }
-            reply(Data("<html><body>Done. Go back to Signer.</body></html>".utf8), "text/html")
-            stop()
-            return
         }
-
-        if request.contains("/profile") {
-            reply(UDIDReader.profile(port: port), "application/x-apple-aspen-config")
-            return
-        }
-        reply(Data("Signer".utf8), "text/plain")
     }
 
-    /// The configuration profile that asks iOS for the device ID.
-    static func profile(port: UInt16) -> Data {
-        let plist: [String: Any] = [
-            "PayloadType": "Profile Service",
-            "PayloadIdentifier": "com.continuum.signer.udid",
-            "PayloadUUID": UUID().uuidString,
-            "PayloadVersion": 1,
-            "PayloadDisplayName": "Read this phone's ID",
-            "PayloadDescription": "Sends this phone's ID back to the Signer app on this phone. Nothing leaves the device.",
-            "PayloadOrganization": "Signer",
-            "PayloadContent": [
-                "URL": "http://127.0.0.1:\(port)/udid",
-                "DeviceAttributes": ["UDID", "SERIAL", "PRODUCT", "VERSION"],
-            ],
-        ]
-        return (try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)) ?? Data()
+    private func close(_ conn: NWConnection) {
+        connections.removeAll { $0 === conn }
+        conn.cancel()
+    }
+
+    private func reply(on conn: NWConnection, _ response: Data, delivered: (@MainActor @Sendable () -> Void)? = nil) {
+        conn.send(content: response, completion: .contentProcessed { [weak self] error in
+            Task { @MainActor in
+                guard let self, self.connections.contains(where: { $0 === conn }) else { return }
+                // Cancelling the connection before this callback can discard the reply to iOS.
+                self.close(conn)
+                if error == nil { delivered?() }
+            }
+        })
     }
 }

@@ -39,7 +39,9 @@ struct SignView: View {
     /// because a sign just failed with "Wrong certificate password".
     @State private var needsPassword = false
     @State private var passwordEntry = ""
-    @AppStorage("installAfterSigning") private var installAfterSigning = true
+    @State private var readError: String?
+    @State private var addingTweaks = false
+    @State private var choosingIcon = false
 
     init(preselected: LibraryApp? = nil) {
         _app = State(initialValue: preselected)
@@ -48,94 +50,159 @@ struct SignView: View {
     // Opened from My apps, so it is pushed into that screen's stack — no stack of its own,
     // and installing is the root screen's single sheet (`Store.pendingInstall`).
     var body: some View {
-        Form {
-            appSection
-            if reading {
-                Section {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Reading the app…").foregroundStyle(.secondary)
-                    }
+        ScrollViewReader { proxy in
+            List {
+                appSection
+                resultSection
+                if info != nil {
+                    certificateSection
+                    customizeSection
+                    insideSection
                 }
             }
-            if info != nil {
-                detailsSection
-                iconSection
-                switchesSection
-                tweaksSection
-                insideSection
-                permissionsSection
+            .signerList()
+            .scrollDismissesKeyboard(.interactively)
+            .disabled(runner.isRunning || reading)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Notice(text: $banner, isError: bannerIsError)
+                    if info != nil { actionBar.actionDock() }
+                }
             }
-            certificateSection
-            actionSection
+            .onChange(of: runner.isRunning) { running in
+                if running { proxy.scrollTo("input", anchor: .top) }
+            }
+            .onChange(of: runner.errorMessage) { message in
+                if message != nil { proxy.scrollTo("failure", anchor: .top) }
+            }
         }
-        .navigationTitle("Sign")
+        .navigationTitle("Sign App")
         .navigationBarTitleDisplayMode(.inline)
-        .overlay(alignment: .bottom) { signToast }
-        .onAppear { if let app, info == nil, !reading { select(app) } }
+        .toolbar {
+            if app != nil {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Change", action: pickApp)
+                        .disabled(runner.isRunning || reading || addingTweaks || choosingIcon)
+                        .accessibilityLabel("Choose a different app")
+                }
+            }
+        }
+        .onAppear { if let app, info == nil, readError == nil, !reading { select(app) } }
+        .onChange(of: photo) { item in
+            guard let item else { return }
+            choosingIcon = true
+            Task {
+                defer { choosingIcon = false; photo = nil }
+                if let data = try? await item.loadTransferable(type: Data.self), let png = SignView.asPNG(data) {
+                    newIcon = png
+                } else { show("Couldn’t open this image.", error: true) }
+            }
+        }
+        .alert("Certificate Password", isPresented: $needsPassword) {
+            SecureField("Certificate password", text: $passwordEntry)
+                .textContentType(.password)
+            Button("Cancel", role: .cancel) { passwordEntry = "" }
+            Button("Save", action: savePassword).disabled(passwordEntry.isEmpty)
+        } message: {
+            Text("Enter the password for \(store.selectedCertificate?.title ?? "your certificate"). It’s saved in the Keychain on this device.")
+        }
     }
 
     @ViewBuilder
-    var signToast: some View {
-        if let banner {
-            Text(banner)
-                .font(.callout)
-                .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
-                .foregroundStyle(bannerIsError ? .red : .primary)
-                .padding(.bottom, 12)
-                .task(id: banner) {
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    if self.banner == banner { self.banner = nil }
-                }
-        }
-    }
-
-    // MARK: sections
-
-    var appSection: some View {
-        Section("App") {
-            if let app, let info {
-                HStack(spacing: 12) {
-                    AppIcon(url: app.iconURL)
-                    VStack(alignment: .leading) {
-                        Text(info.name).font(.body.weight(.medium))
-                        Text("\(info.version) · \(ByteCountFormatter.string(fromByteCount: Int64(info.bytes), countStyle: .file))")
+    private var appSection: some View {
+        Section {
+            if reading {
+                HStack(spacing: 14) {
+                    ProgressView()
+                    Text("Reading app…").foregroundStyle(.secondary)
+                }.padding(.vertical, 12)
+            } else if let app, let info {
+                HStack(spacing: 16) {
+                    if let newIcon, let image = UIImage(data: newIcon) {
+                        Image(uiImage: image).resizable().frame(width: 68, height: 68)
+                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    } else {
+                        AppIcon(url: app.iconURL, size: 68)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(name.isEmpty ? app.name : name).font(.title3.bold())
+                        Text(bundleID).font(.subheadline).foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                        Text([version, app.sizeText, app.sourceName].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                }
+                }.padding(.vertical, 10).id("input")
                 ForEach(info.warnings, id: \.self) { warning in
-                    Label(warning, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                    Label(warning, systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline).foregroundStyle(Ink.warning)
                 }
-                Button("Pick a different app") { pickApp() }
+            } else if let app, let readError {
+                Label(readError, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.danger)
+                Button("Try Again") { select(app) }
             } else {
-                Button {
-                    pickApp()
-                } label: {
-                    Label("Choose an app file", systemImage: "folder")
-                }
-                if !store.library.isEmpty {
-                    Picker("Or one from your list", selection: Binding(
-                        get: { app?.id },
-                        set: { id in
-                            if let found = store.library.first(where: { $0.id == id }) { select(found) }
-                        })) {
-                        Text("None").tag(Optional<UUID>.none)
-                        ForEach(store.library) { Text($0.name).tag(Optional($0.id)) }
-                    }
+                StartPanel(symbol: "signature", title: "Choose an app",
+                           detail: "Review the app, choose your certificate and make any changes before signing.",
+                           actionTitle: "Choose IPA", actionSymbol: "folder", action: pickApp)
+                    .bareRow()
+            }
+        }
+        if app == nil && !reading && !store.library.isEmpty {
+            Section("My Apps") {
+                ForEach(store.library) { item in
+                    Button { select(item) } label: {
+                        HStack(spacing: 12) {
+                            AppIcon(url: item.iconURL, size: 44)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name).font(.headline)
+                                Text("\(item.version) · \(item.isSigned ? "Signed" : "Imported")")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
                 }
             }
         }
+    }
+
+    private var customizeSection: some View {
+        Section("Customize") {
+            DisclosureGroup {
+                detailsSection
+            } label: {
+                ToolLabel(symbol: "textformat", title: "App Details", detail: "Name, bundle ID and version")
+            }
+            DisclosureGroup {
+                iconSection
+            } label: {
+                ToolLabel(symbol: "photo", title: "App Icon", detail: newIcon == nil ? nil : "Custom icon", color: .purple)
+            }
+            DisclosureGroup {
+                switchesSection
+            } label: {
+                ToolLabel(symbol: "slider.horizontal.3", title: "Options", detail: optionsSummary, color: Ink.good)
+            }
+            DisclosureGroup {
+                tweaksSection
+            } label: {
+                ToolLabel(symbol: "puzzlepiece.extension.fill", title: "Add-ons",
+                          detail: tweaks.isEmpty ? nil : "\(tweaks.count) selected", color: Ink.warning)
+            }
+        }
+    }
+
+    private var optionsSummary: String? {
+        let enabled = [fileSharing, proMotion, removeExtensions, removeWatch].filter { $0 }.count
+        if separateCopy { return enabled == 0 ? "Separate copy" : "Separate copy · \(enabled) more" }
+        return enabled == 0 ? nil : "\(enabled) enabled"
     }
 
     var detailsSection: some View {
-        Section("Details") {
+        Group {
             LabeledContent("Name") {
                 TextField("App name", text: $name).multilineTextAlignment(.trailing)
             }
-            LabeledContent("App ID") {
+            LabeledContent("Bundle ID") {
                 TextField("com.example.app", text: $bundleID)
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
@@ -145,7 +212,7 @@ struct SignView: View {
                 TextField("1.0", text: $version).multilineTextAlignment(.trailing)
             }
             if let pattern = pairedPattern, !pattern.hasSuffix("*") {
-                Button("Use the ID my certificate allows") { bundleID = pattern }
+                Button("Use Profile Bundle ID") { bundleID = pattern }
                     .font(.caption)
                 Text("Your certificate allows one app ID (\(pattern)). The app keeps its own ID above "
                      + "and uses that one for its permissions, so it installs beside your other apps. "
@@ -156,38 +223,41 @@ struct SignView: View {
     }
 
     var switchesSection: some View {
-        Section("Changes") {
-            Toggle("Show this app's files in the Files app", isOn: $fileSharing)
-            Toggle("Allow the smoother 120 Hz screen", isOn: $proMotion)
+        Group {
+            Toggle("File sharing", isOn: $fileSharing)
+            Toggle("Allow 120 Hz refresh", isOn: $proMotion)
             Toggle("Install as a separate copy", isOn: $separateCopy)
             Text(separateCopy
                  ? "Gives the app a new ID, so it installs beside the original instead of over it. "
                  + "Its saves and logins start fresh."
                  : "Signs the app with its own ID, so it replaces that same app if you have it.")
                 .font(.caption).foregroundStyle(.secondary)
-            Toggle("Remove the extras bundled with it", isOn: $removeExtensions)
+            Toggle("Remove app extensions", isOn: $removeExtensions)
             if info?.hasWatchApp == true {
-                Toggle("Remove the Apple Watch app", isOn: $removeWatch)
+                Toggle("Remove Watch app", isOn: $removeWatch)
             }
         }
     }
 
     var tweaksSection: some View {
-        Section("Add-ons") {
+        Group {
             ForEach(tweaks, id: \.self) { url in
-                Label(url.lastPathComponent, systemImage: "puzzlepiece.extension")
-                    .font(.callout)
+                HStack {
+                    Text(url.lastPathComponent).font(.callout)
+                    Spacer()
+                    Button(role: .destructive) { tweaks.removeAll { $0 == url } } label: {
+                        Image(systemName: "minus.circle.fill").frame(width: 44, height: 44)
+                    }.buttonStyle(.borderless).accessibilityLabel("Remove \(url.lastPathComponent)")
+                }
             }
-            .onDelete { idx in tweaks.remove(atOffsets: idx) }
             Button {
                 pickTweaks()
             } label: {
-                Label("Add an add-on", systemImage: "plus")
+                Label("Add Library or Package", systemImage: "plus")
             }
-            Text("A standalone .dylib, or a Debian .deb package — the library inside it is taken out "
-                 + "for you. A .deb built with xz or zstd compression cannot be opened yet; most "
-                 + "repositories also offer a .gz one.")
-                .font(.caption2).foregroundStyle(.secondary)
+            .disabled(addingTweaks)
+            Text("Choose .dylib files or .deb packages. Packages compressed with xz or zstd aren’t supported.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
@@ -195,7 +265,7 @@ struct SignView: View {
     /// The engine has written every icon size an app needs since the start (Modifier.writeIcon);
     /// this is the screen for it.
     var iconSection: some View {
-        Section("Icon") {
+        Group {
             HStack(spacing: 12) {
                 if let newIcon, let image = UIImage(data: newIcon) {
                     Image(uiImage: image).resizable()
@@ -218,7 +288,7 @@ struct SignView: View {
                 }
             }
             PhotosPicker(selection: $photo, matching: .images) {
-                Label("Choose a picture", systemImage: "photo")
+                Label("Choose from Photos", systemImage: "photo")
             }
             Button {
                 DocumentPicker.present(multiple: false) { urls in
@@ -227,7 +297,7 @@ struct SignView: View {
                     }
                 }
             } label: {
-                Label("Choose a picture file", systemImage: "doc")
+                Label("Choose from Files", systemImage: "doc")
             }
             if let alternates = info?.alternateIcons, !alternates.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -254,17 +324,10 @@ struct SignView: View {
                     .font(.caption2).foregroundStyle(.secondary)
             }
             if newIcon != nil {
-                Button("Put the app's own icon back", role: .destructive) { newIcon = nil }
+                Button("Restore Original Icon", role: .destructive) { newIcon = nil }
             }
         }
-        .onChange(of: photo) { item in
-            guard let item else { return }
-            Task {
-                if let data = try? await item.loadTransferable(type: Data.self) {
-                    newIcon = SignView.asPNG(data)
-                }
-            }
-        }
+        .disabled(choosingIcon)
     }
 
     /// A photo is usually a JPEG and iPhone icons have to be PNG, so whatever is picked is
@@ -287,175 +350,158 @@ struct SignView: View {
         return square.pngData() ?? image.pngData()
     }
 
-    var insideSection: some View {
-        Section("Inside the app") {
+    private var insideSection: some View {
+        Section("Advanced") {
             NavigationLink {
                 if let app {
-                    // Once a signing run completes, inspect the actual output just written,
-                    // not the input IPA that was selected at the top of this form.
+                    // The inspector follows the output after signing. File edits always target the input.
                     InsideAppView(ipa: runner.finished?.outputURL ?? app.fileURL,
                                   removeLibraries: $removeLibraries)
                 }
             } label: {
-                HStack {
-                    Text("Its programs and what they link")
-                    Spacer()
-                    Text(removeLibraries.isEmpty
-                         ? (runner.finished == nil ? "selected app" : "signed output")
-                         : "\(removeLibraries.count) to remove")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                ToolLabel(symbol: "shippingbox.fill", title: "Linked Libraries",
+                          detail: removeLibraries.isEmpty ? (runner.finished == nil ? nil : "Signed output")
+                              : "\(removeLibraries.count) to remove")
             }
             NavigationLink {
                 if let app {
                     AppFilesView(ipa: app.fileURL, replace: $replaceFiles, remove: $removeFiles)
                 }
             } label: {
-                HStack {
-                    Text("Its files, and editing them")
-                    Spacer()
-                    Text(changeCount == 0 ? "look inside" : "\(changeCount) change"
-                         + (changeCount == 1 ? "" : "s"))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
+                ToolLabel(symbol: "folder.fill", title: "App Files",
+                          detail: changeCount == 0 ? nil : "\(changeCount) edited", color: Ink.warning)
+            }
+            NavigationLink {
+                EntitlementsView(extras: $extras)
+            } label: {
+                ToolLabel(symbol: "lock.shield.fill", title: "Entitlements",
+                          detail: extras.isEmpty ? "App permissions" : "\(extras.count) added", color: .purple)
             }
         }
     }
 
     var changeCount: Int { replaceFiles.count + removeFiles.count }
 
-    var permissionsSection: some View {
-        Section("Permissions") {
-            NavigationLink {
-                EntitlementsView(extras: $extras)
-            } label: {
-                HStack {
-                    Text("What the app is allowed to do")
-                    Spacer()
-                    Text(extras.isEmpty ? "as the certificate says" : "\(extras.count) added")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    var certificateSection: some View {
-        Section("Certificate") {
-            if store.certificates.isEmpty {
-                Text("No certificate yet. Open the File tab, tap your .p12 and choose Import, then tap "
-                     + "your .mobileprovision and choose Import.")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                Picker("Sign with", selection: Binding(
-                    get: { store.selectedCertificateID },
-                    set: { store.selectedCertificateID = $0; store.save() })) {
-                    ForEach(store.certificates) { cert in
-                        Text("\(cert.title) — \(cert.statusWord)").tag(Optional(cert.id))
+    private var certificateSection: some View {
+        Section("Signing Identity") {
+            if let cert = store.selectedCertificate {
+                Menu {
+                    Picker("Certificate", selection: Binding(
+                        get: { store.selectedCertificate?.id },
+                        set: { store.selectedCertificateID = $0; store.save() })) {
+                        ForEach(store.certificates) { item in
+                            Text("\(item.title) · \(item.statusWord)").tag(Optional(item.id))
+                        }
                     }
-                }
-                if let cert = store.selectedCertificate, !cert.isUsable {
-                    Label("This certificate is no good any more. Apps signed with it will not open.",
-                          systemImage: "xmark.octagon")
-                        .font(.caption).foregroundStyle(.red)
-                }
-                if let cert = store.selectedCertificate, store.profile(for: cert) == nil {
-                    Label("No profile paired with it yet — import the .mobileprovision too, or the app "
-                          + "will not install.", systemImage: "exclamationmark.triangle")
-                        .font(.caption).foregroundStyle(.orange)
-                }
-                // The password lives in the Keychain, and iOS can lose that entry when the app
-                // is re-signed under another team (every sideload) or restored to a new phone.
-                // Without this row there was no way back except deleting the certificate.
-                if store.selectedCertificate != nil, !needsPassword {
-                    Button {
-                        passwordEntry = ""
-                        needsPassword = true
-                    } label: {
-                        Label("Certificate password", systemImage: "key")
-                    }
-                    .font(.callout)
-                }
-                if needsPassword {
-                    SecureField("Certificate password", text: $passwordEntry)
-                        .textContentType(.password)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    Button {
-                        savePassword()
-                    } label: {
-                        Label("Save the password", systemImage: "checkmark")
-                    }
-                    .disabled(passwordEntry.isEmpty)
-                    Text("Kept in the iPhone Keychain, only on this phone. Type it once and signing "
-                         + "works again.")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-        }
-    }
-
-    var actionSection: some View {
-        Section {
-            if runner.isRunning {
-                VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: runner.fraction)
-                    Text(runner.message).font(.caption).foregroundStyle(.secondary)
-                }
-                // The way out of a big app. Without this the only stop was to close Signer.
-                Button(role: .destructive) {
-                    runner.cancel()
+                    Button(action: requestPassword) { Label("Edit Password", systemImage: "key") }
                 } label: {
-                    Label(runner.stopping ? "Stopping…" : "Stop signing",
-                          systemImage: "stop.circle")
-                        .frame(maxWidth: .infinity)
+                    HStack {
+                        ToolLabel(symbol: "checkmark.seal.fill", title: cert.title, detail: cert.statusWord,
+                                  color: cert.isUsable ? Ink.accent : Ink.danger)
+                        Spacer()
+                        Image(systemName: "chevron.up.chevron.down").font(.caption.bold())
+                    }.contentShape(Rectangle())
                 }
-                .disabled(runner.stopping)
-            } else if let result = runner.finished {
-                VStack(alignment: .leading, spacing: 6) {
-                    Label("Signed in \(String(format: "%.0f", result.duration)) seconds",
-                          systemImage: "checkmark.circle")
-                        .foregroundStyle(.green)
-                    ForEach(result.warnings, id: \.self) {
-                        Text($0).font(.caption).foregroundStyle(.orange)
+                .buttonStyle(.plain)
+                if !cert.isUsable {
+                    warning("This certificate is expired or revoked. Choose another to install the app.")
+                }
+                if let profile = store.profile(for: cert) {
+                    if let expiry = profile.expires, expiry < Date() {
+                        warning("The provisioning profile has expired. Import a new one before installing.")
                     }
-                    Text(installAfterSigning
-                         ? "It is in My apps too. Installing starts on its own; if the sheet is gone, use the button below."
-                         : "It is in My apps too.")
-                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    warning("Import a matching .mobileprovision to install this app.")
                 }
-                if let signed = runner.finished.flatMap({ result in
-                    // The app that was just signed, not simply the newest one in the list.
-                    store.library.first { $0.fileName == result.outputURL.lastPathComponent }
-                }) {
-                    Button {
-                        store.pendingInstall = signed
-                    } label: {
-                        Label("Install it now", systemImage: "arrow.down.app")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-            } else if let message = runner.errorMessage {
-                Label(message, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
-                // The one failure the person can fix themselves on the spot.
-                if message.lowercased().contains("password") {
-                    Button {
-                        passwordEntry = ""
-                        needsPassword = true
-                    } label: {
-                        Label("Type the certificate password", systemImage: "key")
-                    }
-                }
+            } else {
+                ToolLabel(symbol: "signature", title: "Ad hoc",
+                          detail: "No certificate selected. Standard iOS installs require a certificate and profile.",
+                          color: Ink.warning)
             }
-
-            Button {
-                Task { await sign() }
+            NavigationLink {
+                CertificatesView()
             } label: {
-                Text(runner.isRunning ? "Working…" : "Sign this app")
-                    .frame(maxWidth: .infinity)
+                Text(store.certificates.isEmpty ? "Import Certificate & Profile" : "Manage Certificates")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Ink.accent)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(app == nil || runner.isRunning)
+        }
+    }
+
+    private func warning(_ message: String) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle.fill")
+            .font(.subheadline).foregroundStyle(Ink.warning)
+    }
+
+    private func requestPassword() {
+        passwordEntry = ""
+        needsPassword = true
+    }
+
+    @ViewBuilder
+    private var resultSection: some View {
+        if let message = runner.errorMessage {
+            Section("Signing failed") {
+                Label(message, systemImage: "exclamationmark.circle.fill").foregroundStyle(Ink.danger).id("failure")
+                if message.localizedCaseInsensitiveContains("password") {
+                    Button("Edit Certificate Password", action: requestPassword)
+                }
+            }
+        } else if let result = runner.finished {
+            Section {
+                Label("Signed in \(String(format: "%.1f", result.duration)) s · Saved to My Apps",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Ink.good)
+                ForEach(result.warnings, id: \.self) { warning($0) }
+            }
+        } else if !runner.isRunning && runner.message == "Stopped" {
+            Section { Label("Signing stopped", systemImage: "stop.circle").foregroundStyle(.secondary) }
+        }
+    }
+
+    private var signedCopy: LibraryApp? {
+        guard let result = runner.finished else { return nil }
+        return store.library.first { $0.fileURL.standardizedFileURL == result.outputURL.standardizedFileURL }
+    }
+
+    private var signTitle: String {
+        if reading { return "Reading…" }
+        if addingTweaks { return "Adding libraries…" }
+        if choosingIcon { return "Preparing icon…" }
+        if runner.finished != nil { return "Sign Again" }
+        return store.selectedCertificate == nil ? "Sign Ad Hoc" : "Sign App"
+    }
+
+    @ViewBuilder
+    private var actionBar: some View {
+        if runner.isRunning {
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(runner.stopping ? "Stopping…" : runner.message).lineLimit(2)
+                        Spacer()
+                        Text(runner.fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                    }.font(.subheadline.weight(.semibold))
+                    ProgressView(value: runner.fraction)
+                }
+                Button(role: .destructive) { runner.cancel() } label: {
+                    Image(systemName: "stop.circle.fill").font(.title).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Stop signing").disabled(runner.stopping)
+            }
+        } else if let signed = signedCopy {
+            VStack(spacing: 4) {
+                Button { store.pendingInstall = signed } label: {
+                    Label("Install Signed Copy", systemImage: "arrow.down.app")
+                }.buttonStyle(PrimaryActionStyle())
+                Button(signTitle) { Task { await sign() } }.frame(minHeight: 44)
+                    .disabled(reading || addingTweaks || choosingIcon)
+            }
+        } else {
+            Button { Task { await sign() } } label: {
+                Label(signTitle, systemImage: "signature")
+            }
+            .buttonStyle(PrimaryActionStyle())
+            .disabled(app == nil || reading || addingTweaks || choosingIcon)
         }
     }
 
@@ -479,7 +525,7 @@ struct SignView: View {
                     reading = false
                     if let local, let info {
                         let imported = SigningRunner.addToLibrary(local, info: info)
-                        select(imported)
+                        select(imported, metadata: info)
                     } else {
                         ImportCoordinator.shared.take([url])
                     }
@@ -490,6 +536,8 @@ struct SignView: View {
 
     func pickTweaks() {
         DocumentPicker.present { urls in
+            guard !urls.isEmpty else { return }
+            addingTweaks = true
             Task.detached(priority: .userInitiated) {
                 var kept = [URL]()
                 var problems = [String]()
@@ -519,7 +567,8 @@ struct SignView: View {
                     }
                 }
                 await MainActor.run {
-                    tweaks.append(contentsOf: kept)
+                    addingTweaks = false
+                    for url in kept where !tweaks.contains(url) { tweaks.append(url) }
                     if !problems.isEmpty {
                         banner = problems.joined(separator: " ")
                         bannerIsError = true
@@ -532,22 +581,50 @@ struct SignView: View {
         }
     }
 
-    func select(_ app: LibraryApp) {
+    func select(_ app: LibraryApp, metadata: IPAInfo? = nil) {
+        // A new input must never inherit the last IPA’s edits or its Install button.
+        if self.app?.id != app.id {
+            newIcon = nil
+            photo = nil
+            fileSharing = false
+            proMotion = false
+            removeExtensions = false
+            separateCopy = false
+            removeWatch = false
+            tweaks = []
+            extras = []
+            removeLibraries = []
+            replaceFiles = [:]
+            removeFiles = []
+            runner.finished = nil
+            runner.errorMessage = nil
+            runner.message = ""
+            banner = nil
+        }
         self.app = app
-        // `IPAInfo.read` unpacks the icon catalogue, which is tens of megabytes on a real app.
-        // Doing it here blocked the screen; it happens off the main thread now.
+        readError = nil
+        if let metadata { apply(metadata); return }
         info = nil
         reading = true
-        Task.detached(priority: .userInitiated) {
-            let read = try? IPAInfo.read(app.fileURL)
-            await MainActor.run {
-                reading = false
-                info = read
-                name = read?.name ?? app.name
-                bundleID = read?.bundleID ?? app.bundleID
-                version = read?.version ?? app.version
+        Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try IPAInfo.read(app.fileURL) }
+            }.value
+            guard self.app?.id == app.id else { return }
+            reading = false
+            switch result {
+            case .success(let data): apply(data)
+            case .failure(let error):
+                readError = (error as? SignKitError)?.description ?? error.localizedDescription
             }
         }
+    }
+
+    private func apply(_ data: IPAInfo) {
+        info = data
+        name = data.name
+        bundleID = data.bundleID
+        version = data.version
     }
 
     func savePassword() {
@@ -571,12 +648,13 @@ struct SignView: View {
     }
 
     func sign() async {
-        guard let app else { return }
+        guard let app, info != nil, !reading, !addingTweaks, !choosingIcon, !runner.isRunning else { return }
+        banner = nil
+        runner.errorMessage = nil
         // Never start a sign that is certain to fail. If the certificate's password is not on
         // this phone, put the password box up first and let Sign this app work once it is in.
         if let cert = store.selectedCertificate, SecretStore.get(for: cert.id) == nil, cert.password == nil {
-            needsPassword = true
-            show("Type your certificate's password once, then tap Sign this app again.", error: true)
+            requestPassword()
             return
         }
         var options = SigningOptions()
@@ -598,6 +676,7 @@ struct SignView: View {
         options.compressOutput = compressOutput
         options.adhoc = store.selectedCertificate == nil
         await runner.run(ipa: app.fileURL, options: options, certificate: store.selectedCertificate)
+        if let error = runner.errorMessage { show(error, error: true) }
         // Installing is started by the job itself and shown by the root screen (SignerApp), so it
         // happens even if this screen is gone by then.
     }

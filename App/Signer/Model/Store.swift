@@ -8,7 +8,15 @@ final class Store: ObservableObject {
 
     @Published var certificates: [StoredCertificate] = []
     @Published var profiles: [StoredProfile] = []
-    @Published var library: [LibraryApp] = []
+    // Catalog rows need one lookup, not a filter and a sort per visible app.
+    private(set) var newestByBundle: [String: LibraryApp] = [:]
+    @Published var library: [LibraryApp] = [] {
+        didSet {
+            newestByBundle = Dictionary(library.map { ($0.bundleID, $0) }, uniquingKeysWith: { first, next in
+                Version.isNewer(next.version, than: first.version) ? next : first
+            })
+        }
+    }
     @Published var sources: [Source] = []
     @Published var selectedCertificateID: UUID?
 
@@ -73,9 +81,24 @@ final class Store: ObservableObject {
     }
 
     func save() {
+        try? writeState(sources: sources)
+    }
+
+    private func writeState(sources: [Source]) throws {
         let state = State(certificates: certificates, profiles: profiles, library: library,
                           sources: sources, selectedCertificateID: selectedCertificateID)
-        try? JSONEncoder().encode(state).write(to: stateURL)
+        try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+    }
+
+    func removeSources(_ ids: Set<UUID>) throws -> Int {
+        let remaining = sources.filter { !ids.contains($0.id) }
+        let count = sources.count - remaining.count
+        guard count > 0 else { return 0 }
+        // Only publish the change and discard cached offers once the removal is durable.
+        try writeState(sources: remaining)
+        sources = remaining
+        SourceLoader.shared.evict(ids)
+        return count
     }
 
     var selectedCertificate: StoredCertificate? {

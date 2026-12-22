@@ -15,7 +15,7 @@ enum BackgroundRefresh {
     static let settingKey = "checkSourcesInBackground"
 
     static var isOn: Bool {
-        UserDefaults.standard.object(forKey: settingKey) as? Bool ?? true
+        UserDefaults.standard.bool(forKey: settingKey)
     }
 
     /// Called once as the app starts. Registering has to happen before the app finishes
@@ -41,9 +41,7 @@ enum BackgroundRefresh {
         try? BGTaskScheduler.shared.submit(request)
     }
 
-    /// Ask for permission to put a notification up. Called when the switch is turned on, and
-    /// also once at launch if the switch is already on - it defaults to on, so without the
-    /// second call the question never appeared and no update notice was ever shown.
+    /// Never prompt unless the user has enabled background checks.
     static func askAboutNotifications() async {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         guard settings.authorizationStatus == .notDetermined else { return }
@@ -54,14 +52,22 @@ enum BackgroundRefresh {
     private static func handle(_ task: BGAppRefreshTask) {
         // Line up the next one first: if this is cut short, there is still another coming.
         schedule()
+        guard isOn else { task.setTaskCompleted(success: true); return }
         let work = Task { @MainActor in
             let store = Store.shared
-            await SourceLoader.shared.refreshAll(store.sources)
+            await SourceLoader.shared.refreshAll(store.sources, inBackground: true)
+            guard !Task.isCancelled, isOn else {
+                task.setTaskCompleted(success: false)
+                return
+            }
             let waiting = store.library.filter { SourceLoader.shared.update(for: $0) != nil }
             if !waiting.isEmpty { notify(about: waiting) }
             task.setTaskCompleted(success: true)
         }
-        task.expirationHandler = { work.cancel() }
+        task.expirationHandler = {
+            work.cancel()
+            Task { @MainActor in SourceLoader.shared.cancelBackgroundChecks() }
+        }
     }
 
     /// One notification, naming what is out of date.

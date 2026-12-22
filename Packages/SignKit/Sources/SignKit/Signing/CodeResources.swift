@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(Dispatch)
 import Dispatch
+#endif
 
 /// Builds `_CodeSignature/CodeResources`: the list of hashes for everything in the
 /// app bundle that is not code. The rules below were read off real signed apps
@@ -38,6 +40,12 @@ public enum CodeResources {
         "_CodeSignature/CodeResources", "CodeResources", ".DS_Store", "PkgInfo",
     ]
 
+    static func includes(_ rel: String, executable: String) -> Bool {
+        rel != executable && !rel.hasPrefix("_CodeSignature/") && !alwaysSkipped.contains(rel)
+            && !rel.hasSuffix(".DS_Store") && !rel.hasSuffix("locversion.plist")
+    }
+
+    #if !os(WASI)
     /// Builds the file for one bundle.
     /// - Parameters:
     ///   - bundle: the `.app` (or `.framework`/`.appex`) directory.
@@ -46,8 +54,6 @@ public enum CodeResources {
     public static func build(bundle: URL, mainExecutable: String,
                              nestedCDHashes: [String: Data] = [:]) throws -> Data {
         let fm = FileManager.default
-        var files = [String: Any]()
-        var files2 = [String: Any]()
 
         var paths = [String]()
         if let it = fm.enumerator(at: bundle, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
@@ -68,10 +74,7 @@ public enum CodeResources {
         var wanted = [String]()
         var symlinks = [(String, String)]()
         for rel in paths {
-            if rel == mainExecutable { continue }
-            if rel.hasPrefix("_CodeSignature/") || alwaysSkipped.contains(rel) { continue }
-            if rel.hasSuffix("/.DS_Store") || rel.hasSuffix(".DS_Store") { continue }
-            if rel.hasSuffix("locversion.plist") { continue }
+            guard includes(rel, executable: mainExecutable) else { continue }
 
             let url = bundle.appendingPathComponent(rel)
             let vals = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
@@ -124,6 +127,16 @@ public enum CodeResources {
             throw SignKitError.io("could not read \(wanted[i]) while listing the app's files")
         }
 
+        Trace.note("writing the list of \(wanted.count) files")
+        return try encode(paths: wanted, hashes: hashes, symlinks: symlinks)
+    }
+    #endif
+
+    // Same seal for filesystem and streaming archive readers.
+    static func encode(paths wanted: [String], hashes: [(Data, Data)],
+                       symlinks: [(String, String)] = []) throws -> Data {
+        var files = [String: Any]()
+        var files2 = [String: Any]()
         for (rel, target) in symlinks {
             var entry: [String: Any] = ["symlink": target]
             if rel.contains(".lproj/") { entry["optional"] = true }
@@ -148,7 +161,6 @@ public enum CodeResources {
             }
         }
 
-        Trace.note("writing the list of \(files.count) files")
         let plist: [String: Any] = [
             "files": files,
             "files2": files2,
@@ -158,6 +170,7 @@ public enum CodeResources {
         return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
     }
 
+    #if !os(WASI)
     /// SHA-1 and SHA-256 in one streamed pass over a file.
     static func hashesOfFile(_ url: URL) throws -> (Data, Data) {
         guard let handle = try? FileHandle(forReadingFrom: url) else {
@@ -194,4 +207,5 @@ public enum CodeResources {
         try data.write(to: dir.appendingPathComponent("CodeResources"))
         return Hasher.hash(hashKind, data)
     }
+    #endif
 }

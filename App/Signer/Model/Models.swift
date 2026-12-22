@@ -64,20 +64,24 @@ struct StoredCertificate: Codable, Identifiable, Hashable {
         return Int(e.timeIntervalSinceNow / 86400)
     }
 
-    /// One word, the way ESign shows it: Good, Revoked, Expired.
+    // A previous good check can outlive the certificate. Check the actual date,
+    // not daysLeft (which rounds the last few hours after expiry to zero).
+    var isExpired: Bool { revocationState == .expired || (expires.map { $0 <= Date() } ?? false) }
+
     var statusWord: String {
+        if revocationState != .revoked && isExpired { return "Expired" }
         switch revocationState {
         case .revoked: return "Revoked"
         case .expired: return "Expired"
         case .good: return "Good"
-        case .offline: return (daysLeft ?? 1) < 0 ? "Expired" : "Not checked"
+        case .offline: return "Not checked"
         // Never asked, against asked-and-no-answer: two different things to a person.
-        case .unknown: return (daysLeft ?? 1) < 0 ? "Expired" : (lastChecked == nil ? "Unchecked" : "No answer")
+        case .unknown: return lastChecked == nil ? "Unchecked" : "No answer"
         }
     }
 
     var isUsable: Bool {
-        revocationState != .revoked && (daysLeft ?? 1) >= 0
+        revocationState != .revoked && !isExpired
     }
 
     var expiryText: String {
@@ -149,7 +153,7 @@ struct LibraryApp: Codable, Identifiable, Hashable {
 }
 
 /// An app repository ("source") the user added.
-struct Source: Codable, Identifiable, Hashable {
+struct Source: Codable, Identifiable, Hashable, Sendable {
     var id: UUID
     var url: URL
     var name: String

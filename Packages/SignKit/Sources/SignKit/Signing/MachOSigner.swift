@@ -133,6 +133,12 @@ public struct MachOSigner {
                                                    entitlements: options.entitlements)
         cd.flags = options.adhoc ? CSFlags.adhoc : 0
         cd.hashCode(of: slice.data)
+        return try seal(cd, options: options)
+    }
+
+    // The file, memory and browser paths differ only in how they read pages.
+    func seal(_ directory: CodeDirectory, options: Options) throws -> Data {
+        var cd = directory
 
         // Special slots.
         let requirements = options.adhoc

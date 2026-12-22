@@ -151,7 +151,7 @@ final class ImportCoordinator: ObservableObject {
                         try? FileManager.default.copyItem(at: saved, to: dest)
                         notes.append("Saved the add-on \(saved.lastPathComponent)")
                     case .other, .app:
-                        notes.append("Saved \(saved.lastPathComponent) to the File tab")
+                        notes.append("Saved \(saved.lastPathComponent) to Files")
                     }
                 }
             } catch let e as SignKitError {
@@ -164,7 +164,7 @@ final class ImportCoordinator: ObservableObject {
         }
 
         if !notes.isEmpty {
-            show(notes.count == 1 ? notes[0] : notes.joined(separator: " · "), error: failed)
+            show(notes.count == 1 ? notes[0] : notes.joined(separator: "\n"), error: failed)
         }
     }
 
@@ -188,10 +188,6 @@ final class ImportCoordinator: ObservableObject {
     func show(_ text: String, error: Bool = false) {
         message = text
         isError = error
-        Task {
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            if message == text { message = nil }
-        }
     }
 }
 
@@ -201,36 +197,29 @@ struct ImportOverlay: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .overlay(alignment: .bottom) {
+            // Make room instead of covering a signing action, keyboard or tab bar.
+            .safeAreaInset(edge: .top, spacing: 0) {
                 if coordinator.busy {
-                    VStack(spacing: 7) {
-                        ProgressView(value: coordinator.progress)
-                        Text("Importing \(coordinator.currentName)")
-                            .font(.caption)
-                            .lineLimit(1)
+                    HStack(spacing: 12) {
+                        SymbolTile(symbol: "tray.and.arrow.down.fill")
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Importing \(coordinator.currentName)")
+                                .font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                            ProgressView(value: coordinator.progress)
+                        }
                     }
-                    .padding(.horizontal, 18).padding(.vertical, 12)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-                    .padding(.horizontal, 24)
-                    .padding(.bottom, 58)
-                } else if let message = coordinator.message {
-                    Text(message)
-                        .font(.callout)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .foregroundStyle(coordinator.isError ? Color.red : Color.primary)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 60)
-                        .transition(.opacity)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(.regularMaterial)
+                } else {
+                    Notice(text: $coordinator.message, isError: coordinator.isError)
                 }
             }
             .alert("Certificate Password", isPresented: Binding(
                 get: { coordinator.pendingCertificate != nil },
                 set: { if !$0 { coordinator.pendingCertificate = nil } })) {
-                SecureField("Please enter the certificate password", text: $coordinator.password)
-                Button("Cancel", role: .cancel) { coordinator.pendingCertificate = nil }
-                Button("OK") { coordinator.finishCertificate() }
+                SecureField("Certificate password", text: $coordinator.password)
+                Button("Cancel", role: .cancel) { coordinator.password = ""; coordinator.pendingCertificate = nil }
+                Button("Import") { coordinator.finishCertificate() }
             } message: {
                 Text("Leave it empty if the certificate has no password.")
             }
